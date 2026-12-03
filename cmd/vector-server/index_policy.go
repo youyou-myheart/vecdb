@@ -48,6 +48,22 @@ func indexPolicyFromEnv() (vector.IndexPolicy, error) {
 		}
 		recall.Cooldown = value
 	}
+	if raw := os.Getenv("HNSW_METRIC"); raw != "" {
+		switch raw {
+		case vector.MetricL2, vector.MetricIP, vector.MetricCosine:
+			policy.Metric = raw
+		default:
+			return policy, fmt.Errorf("HNSW_METRIC must be one of l2, ip, cosine")
+		}
+	}
+	if raw := os.Getenv("HNSW_QUANTIZATION"); raw != "" {
+		switch raw {
+		case vector.QuantF64, vector.QuantF32, vector.QuantSQ8:
+			policy.Quantization = raw
+		default:
+			return policy, fmt.Errorf("HNSW_QUANTIZATION must be one of f64, f32, sq8")
+		}
+	}
 	policy.Recall = &recall
 	return policy, nil
 }

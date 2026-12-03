@@ -17,6 +17,7 @@ type indexWriter struct {
 	op             sync.Mutex
 	mu             sync.Mutex
 	lease          indexLease
+	pendingGrant   *indexLease
 	leaderLease    shardlog.Node
 	replicaLease   *lease.Handle
 	publisher      IndexPartitionID
@@ -96,6 +97,10 @@ func (g *graphReplica) syncLeased(ctx context.Context, s *Service, rebuild bool,
 	w.op.Lock()
 	defer w.op.Unlock()
 	w.mu.Lock()
+	if w.pendingGrant != nil {
+		w.adoptGrantLocked(*w.pendingGrant)
+		w.pendingGrant = nil
+	}
 	live := w.replicaLive()
 	grant, liveGrant := w.leaderLease.Snapshot()
 	leader := liveGrant && grant.Epoch == w.lease.Generation

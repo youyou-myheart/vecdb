@@ -38,7 +38,7 @@ func transformPatch(data []byte, dimension int, vector func(uint64) ([]float32, 
 	r.meta()
 	stride, upper := r.meta()
 	count := r.u64()
-	if r.err != nil || stride < uint64(dimension*4+12) || upper < 4 || count > uint64(len(r.data))/44 {
+	if r.err != nil || stride < uint64(dimension*4+12) || upper < 4 || upper > 512<<20 || count > uint64(len(r.data))/44 {
 		return nil, errors.New("invalid compact patch header")
 	}
 	out = append(out, start[:len(start)-len(r.data)]...)
@@ -61,7 +61,7 @@ func transformPatch(data []byte, dimension int, vector func(uint64) ([]float32, 
 				if vector != nil {
 					input, output = compacted, stride
 				}
-				if level < 0 || level > 64 || uint64(len(base)) != input || uint64(len(extra)) != uint64(level)*upper {
+				if level < 0 || level > 64 || uint64(len(base)) != input || (level == 0 && len(extra) != 0) || (level > 0 && (uint64(len(extra))/uint64(level) != upper || uint64(len(extra))%uint64(level) != 0)) {
 					return nil, errors.New("invalid compact node image")
 				}
 				out = binary.LittleEndian.AppendUint64(out, output)

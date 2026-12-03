@@ -269,31 +269,56 @@ func (p *remotePartition) cachedRoutedCall(ctx context.Context, op string, q Sea
 			continue
 		}
 		start := int(p.rotation.Add(1) % uint64(len(owners)))
-		for i := range owners {
-			o := owners[(start+i)%len(owners)]
-			attempt, done := context.WithCancel(ctx)
-			if op == "search" {
+		useCooling := op == "search" || op == "follower_search"
+		passes := 1
+		if useCooling {
+			passes = 2
+		}
+		tried := make([]bool, len(owners))
+		for pass := 0; pass < passes; pass++ {
+			for i := range owners {
+				idx := (start + i) % len(owners)
+				if tried[idx] {
+					continue
+				}
+				o := owners[idx]
+				if useCooling && pass == 0 && p.cluster.routeCooling(o) {
+					continue
+				}
+				tried[idx] = true
+				attempt, done := context.WithCancel(ctx)
+				if op == "search" {
+					done()
+					attempt, done = context.WithTimeout(ctx, 2*time.Second)
+				}
+				payload := partitionRPC{Namespace: p.cluster.root.Prefix, Partition: o.Partition, Epoch: o.Epoch, Session: o.Session, Operation: op, Query: q, ReadThrough: through, Delivery: delivery}
+				timer := p.cluster.observations.pipeline.track("replica_rpc_"+op, string(p.id))
+				reply, callErr := p.cluster.sendPartition(attempt, o, payload)
+				timer(&callErr)
 				done()
-				attempt, done = context.WithTimeout(ctx, 2*time.Second)
-			}
-			payload := partitionRPC{Namespace: p.cluster.root.Prefix, Partition: o.Partition, Epoch: o.Epoch, Session: o.Session, Operation: op, Query: q, ReadThrough: through, Delivery: delivery}
-			timer := p.cluster.observations.pipeline.track("replica_rpc_"+op, string(p.id))
-			reply, callErr := p.cluster.sendPartition(attempt, o, payload)
-			timer(&callErr)
-			done()
-			if callErr == nil {
-				return reply, nil
-			}
-			var epochErr *SourceEpochError
-			if errors.As(callErr, &epochErr) {
-				return reply, callErr
-			}
-			last = callErr
-			if op == "follower_search" && (errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, ErrFollowerQueueFull)) {
-				return reply, callErr
-			}
-			if ctx.Err() != nil {
-				return partitionReply{}, fmt.Errorf("%w: %w", ErrPartitionUnavailable, ctx.Err())
+				if callErr == nil {
+					if useCooling {
+						p.cluster.markRoute(o, false)
+					}
+					return reply, nil
+				}
+				var epochErr *SourceEpochError
+				if errors.As(callErr, &epochErr) {
+					return reply, callErr
+				}
+				if errors.Is(callErr, ErrNotVisible) {
+					return reply, callErr
+				}
+				last = callErr
+				if op == "follower_search" && (errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, ErrFollowerQueueFull)) {
+					return reply, callErr
+				}
+				if useCooling && !errors.Is(callErr, ErrConflict) {
+					p.cluster.markRoute(o, true)
+				}
+				if ctx.Err() != nil {
+					return partitionReply{}, fmt.Errorf("%w: %w", ErrPartitionUnavailable, ctx.Err())
+				}
 			}
 		}
 		p.cluster.expireSearchRoutes(state)

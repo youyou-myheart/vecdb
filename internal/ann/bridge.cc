@@ -6,22 +6,40 @@
 #include <shared_mutex>
 #include <exception>
 #include "journal.h"
+static std::unique_ptr<hnswlib::SpaceInterface<float>> make_space(int d, int metric) {
+ if (metric == 0) return std::unique_ptr<hnswlib::SpaceInterface<float>>(new hnswlib::L2Space(d));
+ if (metric == 1) return std::unique_ptr<hnswlib::SpaceInterface<float>>(new hnswlib::InnerProductSpace(d));
+ throw std::runtime_error("unsupported metric");
+}
+class BitsetFilter : public hnswlib::BaseFilterFunctor {
+ public:
+ const uint64_t* bits;
+ uint64_t word_count;
+ BitsetFilter(const uint64_t* b, uint64_t words) : bits(b), word_count(words) {}
+ bool operator()(hnswlib::labeltype id) override {
+  uint64_t w = static_cast<uint64_t>(id) >> 6;
+  if (w >= word_count) return false;
+  return ((bits[w] >> (static_cast<uint64_t>(id) & 63)) & 1ULL) != 0;
+ }
+};
 struct Index {
- hnswlib::L2Space space;
+ std::unique_ptr<hnswlib::SpaceInterface<float>> space;
  std::unique_ptr<hnswlib::HierarchicalNSW<float>> graph;
  std::shared_timed_mutex mu;
  std::unique_ptr<journal::Capture> capture;
- Index(int d,int m,int ef):space(d),graph(new hnswlib::HierarchicalNSW<float>(&space,256,m,ef,42)){}
+ Index(int d,int m,int ef,int metric):space(make_space(d,metric)),graph(new hnswlib::HierarchicalNSW<float>(space.get(),256,m,ef,42)){}
 };
 static char* fail(const std::exception& e){return strdup(e.what());}
 extern "C" {
 char* ann_vector(void*p,uint64_t label,float*out){try{auto&x=*static_cast<Index*>(p);std::shared_lock<std::shared_timed_mutex>lock(x.mu);auto found=x.graph->label_lookup_.find(label);if(found==x.graph->label_lookup_.end())throw std::runtime_error("missing patch vector label");memcpy(out,x.graph->getDataByInternalId(found->second),x.graph->data_size_);return nullptr;}catch(const std::exception&e){return fail(e);}}
-void* ann_new(int d,int m,int ef,char** error){try{return new Index(d,m,ef);}catch(const std::exception& e){*error=fail(e);return nullptr;}}
+void* ann_new(int d,int m,int ef,char** error){return ann_new_metric(d,m,ef,0,error);}
+void* ann_new_metric(int d,int m,int ef,int metric,char** error){try{return new Index(d,m,ef,metric);}catch(const std::exception& e){*error=fail(e);return nullptr;}}
 void ann_free(void* p){delete static_cast<Index*>(p);}
 char* ann_add(void* p,uint64_t id,const float* v){try{auto& x=*static_cast<Index*>(p);std::unique_lock<std::shared_timed_mutex> lock(x.mu);if(x.capture && x.graph->label_lookup_.count(id))throw std::runtime_error("journal requires new labels");if(x.graph->cur_element_count==x.graph->max_elements_){const size_t max_cap=(size_t(512u)<<20)/x.graph->size_data_per_element_;if(x.graph->max_elements_>=max_cap)throw std::runtime_error("graph capacity limit exceeded");size_t next_cap=x.graph->max_elements_?x.graph->max_elements_*2:256;if(next_cap>max_cap)next_cap=max_cap;x.graph->resizeIndex(next_cap);}x.graph->addPoint(v,id);return nullptr;}catch(const std::exception& e){return fail(e);}}
-char* ann_search(void* p,const float* v,int k,int ef,uint64_t* ids,int* count,uint64_t* computations){try{auto& x=*static_cast<Index*>(p);std::shared_lock<std::shared_timed_mutex> lock(x.mu);size_t work=0;auto hits=x.graph->searchKnnQuery(v,k,nullptr,std::max(k,ef),&work);*count=hits.size();int j=0;while(!hits.empty()){ids[j++]=hits.top().second;hits.pop();}*computations=work;return nullptr;}catch(const std::exception& e){return fail(e);}}
+char* ann_search(void* p,const float* v,int k,int ef,uint64_t* ids,int* count,uint64_t* computations){return ann_search_filtered(p,v,k,ef,nullptr,0,ids,count,computations);}
+char* ann_search_filtered(void* p,const float* v,int k,int ef,const uint64_t* allow_bits,uint64_t word_count,uint64_t* ids,int* count,uint64_t* computations){try{auto& x=*static_cast<Index*>(p);std::shared_lock<std::shared_timed_mutex> lock(x.mu);size_t work=0;hnswlib::BaseFilterFunctor* filter=nullptr;BitsetFilter bf(allow_bits,word_count);if(allow_bits!=nullptr){filter=&bf;}auto hits=x.graph->searchKnnQuery(v,k,filter,std::max(k,ef),&work);*count=hits.size();int j=0;while(!hits.empty()){ids[j++]=hits.top().second;hits.pop();}*computations=work;return nullptr;}catch(const std::exception& e){return fail(e);}}
 char* ann_save(void* p,const char* path){try{auto& x=*static_cast<Index*>(p);std::unique_lock<std::shared_timed_mutex> lock(x.mu);x.graph->saveIndex(path);return nullptr;}catch(const std::exception& e){return fail(e);}}
-char* ann_load(void* p,const char* path){try{auto& x=*static_cast<Index*>(p);std::unique_lock<std::shared_timed_mutex> lock(x.mu);x.graph.reset(new hnswlib::HierarchicalNSW<float>(&x.space,path));return nullptr;}catch(const std::exception& e){return fail(e);}}
+char* ann_load(void* p,const char* path){try{auto& x=*static_cast<Index*>(p);std::unique_lock<std::shared_timed_mutex> lock(x.mu);x.graph.reset(new hnswlib::HierarchicalNSW<float>(x.space.get(),path));return nullptr;}catch(const std::exception& e){return fail(e);}}
 }
 
 extern "C" {

@@ -57,12 +57,14 @@ func improvePlacementInDomain(layout PartitionLayout, workers []ClusterNode, tar
 				if sourceLoad <= destLoad*1.2 {
 					continue
 				}
-				// Require a meaningful reduction in squared normalized load. Avoid moving
-				// an indivisible hot shard back and forth when the destination would be worse.
+				// Require a meaningful reduction in squared normalized load. Scale
+				// the minimum threshold by normalized cost so high-capacity workers
+				// are not permanently prevented from rebalancing.
 				before := sourceLoad*sourceLoad + destLoad*destLoad
 				after := math.Pow((loads[source.ID]-cost)/capacity(source), 2) + math.Pow((loads[dest.ID]+cost)/capacity(dest), 2)
 				gain := before - after
-				if gain > cost*cost*.01 && gain > bestGain {
+				normCost := cost / max(capacity(source), capacity(dest))
+				if gain > normCost*normCost*.01 && gain > bestGain {
 					bestGain = gain
 					chosen = b.Index
 					from = slot

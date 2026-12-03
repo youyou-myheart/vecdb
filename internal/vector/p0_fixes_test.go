@@ -425,6 +425,9 @@ func TestP0CheckpointRetirementRawGraphPruneAndCollectBackoff(t *testing.T) {
 	}
 	failFirst := &failOneBlob{partitionBlobs: f.objects.Client.(*partitionBlobs), failKey: m1.Key}
 	f.objects.Client = failFirst
+	tx, _ = f.r.begin()
+	nowBefore1 := txnMillis(tx)
+	_ = tx.Rollback()
 	err = g.journal.CollectObjects(f.ctx, g.repo, g.objects, 128)
 	if !errors.Is(err, injected) {
 		t.Fatalf("expected injected error for first key, got %v", err)
@@ -437,22 +440,24 @@ func TestP0CheckpointRetirementRawGraphPruneAndCollectBackoff(t *testing.T) {
 	tx, _ = f.r.begin()
 	var after trackedObject
 	_ = readJSON(f.ctx, tx, g.journal.objectKey(m1), &after)
-	if after.Attempts != 1 || after.NextAttempt < txnMillis(tx)+60000 {
-		t.Fatalf("unexpected backoff after attempt 1: %+v", after)
+	if after.Attempts != 1 || after.NextAttempt < nowBefore1+60000 {
+		t.Fatalf("unexpected backoff after attempt 1: %+v (nowBefore1=%d)", after, nowBefore1)
 	}
 	after.NextAttempt = 0
 	_ = putJSON(tx, g.journal.objectKey(m1), after)
 	_ = tx.Commit(f.ctx)
 	failFirst.failKey = ""
+	tx, _ = f.r.begin()
+	nowBefore2 := txnMillis(tx)
+	_ = tx.Rollback()
 	if err = g.journal.CollectObjects(f.ctx, g.repo, g.objects, 128); err != nil {
 		t.Fatal(err)
 	}
 	tx, _ = f.r.begin()
 	_ = readJSON(f.ctx, tx, g.journal.objectKey(m1), &after)
-	now2 := txnMillis(tx)
 	_ = tx.Rollback()
-	if after.Attempts != 2 || after.NextAttempt < now2+5*60*1000 {
-		t.Fatalf("expected exponential backoff (>=5m) after attempt 2, got %+v (now=%d)", after, now2)
+	if after.Attempts != 2 || after.NextAttempt < nowBefore2+5*60*1000 {
+		t.Fatalf("expected exponential backoff (>=5m) after attempt 2, got %+v (nowBefore2=%d)", after, nowBefore2)
 	}
 }
 

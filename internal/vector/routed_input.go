@@ -126,7 +126,7 @@ func (g *graphReplica) enqueue(ctx context.Context, q Delivery) (err error) {
 	// Own the validated data until commit; callers cannot modify a queued batch.
 	events := make([]LogEvent, len(q.Events))
 	for n, event := range q.Events {
-		events[n] = LogEvent{Sequence: event.Sequence, Record: cloneRecord(event.Record)}
+		events[n] = LogEvent{Sequence: event.Sequence, Record: cloneRecord(event.Record), PreviousIndex: event.PreviousIndex}
 	}
 	q.Events = events
 	// The accepted epoch is rechecked in the durable commit transaction.
@@ -202,6 +202,7 @@ func (g *graphReplica) commitRouted(ctx context.Context, s *Service, h GraphHead
 	}
 	var inputs []Delivery
 	var records []Record
+	var rejectedErr error
 	for _, q := range batch {
 		if g.fastAppend {
 			e = validateAdmitted(h, q.Delivery)
@@ -209,18 +210,31 @@ func (g *graphReplica) commitRouted(ctx context.Context, s *Service, h GraphHead
 			e = g.input.cluster.validateDelivery(ctx, tx, g.journal.id, q.Delivery, h)
 		}
 		if e != nil {
-			return e
+			// Isolate per-source validation failures so healthy co-batched
+			// sources still commit instead of being dropped.
+			g.observeSourceEpochRejection("commit", e)
+			g.input.cluster.signalSource(q.Source, "retry", false)
+			if rejectedErr == nil {
+				rejectedErr = e
+			}
+			continue
 		}
 		if q.Through <= h.Sources[fmt.Sprint(q.Source)] {
 			continue
 		}
 		inputs = append(inputs, q.Delivery)
 		for _, event := range q.Events {
-			records = append(records, event.Record)
+			rec := event.Record
+			if !rec.Deleted && event.PreviousIndex == g.journal.id && g.input.cluster.layout.Routing.target(rec.Vector) != g.journal.id {
+				// Targeted cross-cluster move removal: emit a local tombstone at
+				// rec.Revision so the old cluster drops the stale vector immediately.
+				rec = Record{ID: rec.ID, Revision: rec.Revision, Deleted: true}
+			}
+			records = append(records, rec)
 		}
 	}
 	if len(inputs) == 0 {
-		return nil
+		return rejectedErr
 	}
 	started := make([]time.Time, 0, len(batch))
 	for _, q := range batch {

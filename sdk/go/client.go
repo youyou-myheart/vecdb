@@ -30,6 +30,7 @@ type Client struct {
 	partitions    uint32
 	proxyOnly     bool
 	routes        map[uint32]*dataRoute
+	links         map[string]*dataRouteConnection
 	queryMu       sync.Mutex
 	queryState    *pb.ClusterStatus
 	queryUpdated  time.Time
@@ -75,7 +76,7 @@ func Dial(ctx context.Context, target, token string, opts Options) (*Client, err
 	if e != nil {
 		return nil, e
 	}
-	return &Client{VectorStoreClient: pb.NewVectorStoreClient(conn), conn: conn, dialOpts: dialOpts, timeout: opts.Timeout, routes: make(map[uint32]*dataRoute), queryInterval: opts.SearchRefreshInterval}, nil
+	return &Client{VectorStoreClient: pb.NewVectorStoreClient(conn), conn: conn, dialOpts: dialOpts, timeout: opts.Timeout, routes: make(map[uint32]*dataRoute), links: make(map[string]*dataRouteConnection), queryInterval: opts.SearchRefreshInterval}, nil
 }
 func (c *Client) Close() error {
 	c.queryMu.Lock()
@@ -88,9 +89,10 @@ func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.closed = true
-	for _, r := range c.routes {
-		r.link.conn.Close()
+	for _, link := range c.links {
+		link.conn.Close()
 	}
+	clear(c.links)
 	clear(c.routes)
 	return c.conn.Close()
 }

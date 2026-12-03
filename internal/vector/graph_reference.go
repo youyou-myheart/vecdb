@@ -109,10 +109,7 @@ func (i *HNSWIndex) expandReferenceDelta(d GraphDelta) (GraphDelta, error) {
 			if !ok || r.Revision != meta.Revision || r.Deleted {
 				return nil, errors.New("reference node mismatch")
 			}
-			v = make([]float32, len(r.Vector))
-			for n, x := range r.Vector {
-				v[n] = float32(x)
-			}
+			v = graphFloat32Vector(i.config.Metric, r.Vector)
 		} else {
 			var e error
 			v, e = i.graph.Vector(label)

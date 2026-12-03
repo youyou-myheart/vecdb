@@ -115,7 +115,13 @@ func (i *HNSWIndex) recallView(ctx context.Context, previous []string) (recallPr
 	needsOracle := false
 	for _, id := range anchors {
 		r := i.records[id]
-		for _, v := range [][]float64{r.Vector, nearbyRecallVector(r)} {
+		vec, err := i.recordVectorLocked(id)
+		if err != nil {
+			return result, nil, nil, err
+		}
+		rWithVec := r
+		rWithVec.Vector = vec
+		for _, v := range [][]float64{vec, nearbyRecallVector(rWithVec)} {
 			if err := ctx.Err(); err != nil {
 				return result, nil, nil, err
 			}
@@ -141,7 +147,11 @@ func (i *HNSWIndex) recallView(ctx context.Context, previous []string) (recallPr
 		}
 		visited++
 		if !r.Deleted {
-			vectors = append(vectors, r.Vector)
+			vec, err := i.recordVectorLocked(r.ID)
+			if err != nil {
+				return result, nil, nil, err
+			}
+			vectors = append(vectors, vec)
 		}
 	}
 	return result, queries, vectors, nil
@@ -162,13 +172,14 @@ func (i *HNSWIndex) probeRecall(ctx context.Context, previous []string) (recallP
 	for q := range bounds {
 		bounds[q] = make(topK, 0, recallK)
 	}
+	metric := i.config.Metric
 	for n, v := range vectors {
 		if n%64 == 0 && ctx.Err() != nil {
 			return result, ctx.Err()
 		}
 		for j, q := range queries {
 			if !q.exact {
-				bounds[j].offer(candidate{distance: l2(q.vector, v)}, recallK)
+				bounds[j].offer(candidate{distance: metricDistance(metric, q.vector, v)}, recallK)
 			}
 		}
 	}

@@ -12,17 +12,27 @@ import (
 )
 
 type IndexConfig struct {
-	M              int `json:"m"`
-	EFConstruction int `json:"ef_construction"`
-	EFSearch       int `json:"ef_search"`
-	ExactThreshold int `json:"exact_threshold"`
-	MaxCandidates  int `json:"max_candidates"`
+	M              int    `json:"m"`
+	EFConstruction int    `json:"ef_construction"`
+	EFSearch       int    `json:"ef_search"`
+	ExactThreshold int    `json:"exact_threshold"`
+	MaxCandidates  int    `json:"max_candidates"`
+	Metric         string `json:"metric,omitempty"`
+	Quantization   string `json:"quantization,omitempty"`
 }
 
-func DefaultIndexConfig() IndexConfig { return IndexConfig{16, 200, 256, 128, 4096} }
+func DefaultIndexConfig() IndexConfig {
+	return IndexConfig{M: 16, EFConstruction: 200, EFSearch: 256, ExactThreshold: 128, MaxCandidates: 4096}
+}
 func (c IndexConfig) validate() error {
 	if c.M < 2 || c.M > 64 || c.EFConstruction < c.M || c.EFConstruction > 4096 || c.EFSearch < 1 || c.EFSearch > 4096 || c.ExactThreshold < 0 || c.MaxCandidates < 1 || c.MaxCandidates > 100000 {
 		return errors.New("invalid HNSW configuration")
+	}
+	if !validMetric(c.Metric) {
+		return errors.New("unsupported HNSW metric")
+	}
+	if !validQuantization(c.Quantization) {
+		return errors.New("unsupported HNSW quantization")
 	}
 	return nil
 }
@@ -48,6 +58,9 @@ type HNSWIndex struct {
 	graph                *ann.Graph
 	records              map[string]Record
 	nodes                map[uint64]nodeVersion
+	recordLabel          map[string]uint64
+	liveBits             []uint64
+	sq8                  map[string]quantizedVec
 	postings             payloadIndex
 	dimension            int
 	config               IndexConfig
@@ -64,12 +77,160 @@ func NewHNSWIndex(d int, c IndexConfig) (*HNSWIndex, error) {
 	if err := c.validate(); err != nil {
 		return nil, err
 	}
-	graph, err := ann.New(d, c.M, c.EFConstruction)
+	graph, err := ann.NewWithMetric(d, c.M, c.EFConstruction, c.Metric)
 	if err != nil {
 		return nil, err
 	}
-	return &HNSWIndex{graph: graph, records: map[string]Record{}, nodes: map[uint64]nodeVersion{}, postings: payloadIndex{}, dimension: d, config: c, exactThreshold: c.ExactThreshold}, nil
+	var sq map[string]quantizedVec
+	if c.Quantization == QuantSQ8 {
+		sq = map[string]quantizedVec{}
+	}
+	return &HNSWIndex{
+		graph:          graph,
+		records:        map[string]Record{},
+		nodes:          map[uint64]nodeVersion{},
+		recordLabel:    map[string]uint64{},
+		sq8:            sq,
+		postings:       payloadIndex{},
+		dimension:      d,
+		config:         c,
+		exactThreshold: c.ExactThreshold,
+	}, nil
 }
+
+func (i *HNSWIndex) storeRecord(r Record) Record {
+	c := cloneRecord(r)
+	if isCompactQuantization(i.config.Quantization) {
+		c.Vector = nil
+	}
+	return c
+}
+
+func (i *HNSWIndex) setLiveLabelLocked(id string, label uint64) {
+	if old, ok := i.recordLabel[id]; ok {
+		if w := int(old >> 6); w < len(i.liveBits) {
+			i.liveBits[w] &^= 1 << (old & 63)
+		}
+	}
+	word := int(label >> 6)
+	if word >= len(i.liveBits) {
+		grow := max(word+1, len(i.liveBits)*2)
+		next := make([]uint64, grow)
+		copy(next, i.liveBits)
+		i.liveBits = next
+	}
+	i.liveBits[word] |= 1 << (label & 63)
+	i.recordLabel[id] = label
+}
+
+func (i *HNSWIndex) clearLiveLabelLocked(id string) {
+	if old, ok := i.recordLabel[id]; ok {
+		if w := int(old >> 6); w < len(i.liveBits) {
+			i.liveBits[w] &^= 1 << (old & 63)
+		}
+		delete(i.recordLabel, id)
+	}
+}
+
+func (i *HNSWIndex) rebuildAuxIndexesLocked() error {
+	i.recordLabel = make(map[string]uint64, i.live)
+	if i.next > 0 {
+		i.liveBits = make([]uint64, int(i.next>>6)+1)
+	} else {
+		i.liveBits = nil
+	}
+	if i.config.Quantization == QuantSQ8 {
+		i.sq8 = make(map[string]quantizedVec, i.live)
+	} else {
+		i.sq8 = nil
+	}
+	for label, meta := range i.nodes {
+		r, ok := i.records[meta.ID]
+		if !ok || r.Deleted || r.Revision != meta.Revision {
+			continue
+		}
+		i.setLiveLabelLocked(r.ID, label)
+		if i.config.Quantization == QuantSQ8 {
+			var v32 []float32
+			if len(r.Vector) > 0 {
+				v32 = graphFloat32Vector(i.config.Metric, r.Vector)
+			} else {
+				var err error
+				v32, err = i.graph.Vector(label)
+				if err != nil {
+					return err
+				}
+			}
+			i.sq8[r.ID] = quantizeSQ8Float32(v32)
+		}
+	}
+	return nil
+}
+
+func (i *HNSWIndex) recordVectorLocked(id string) ([]float64, error) {
+	r := i.records[id]
+	if len(r.Vector) > 0 {
+		return r.Vector, nil
+	}
+	label, ok := i.recordLabel[id]
+	if !ok {
+		return nil, errors.New("missing live label for record")
+	}
+	v32, err := i.graph.Vector(label)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]float64, len(v32))
+	for j, x := range v32 {
+		out[j] = float64(x)
+	}
+	return out, nil
+}
+
+func (i *HNSWIndex) materializeRecordLocked(r Record) (Record, error) {
+	c := cloneRecord(r)
+	if !c.Deleted && len(c.Vector) == 0 {
+		v, err := i.recordVectorLocked(c.ID)
+		if err != nil {
+			return Record{}, err
+		}
+		c.Vector = v
+	}
+	return c, nil
+}
+
+func (i *HNSWIndex) snapshotRecordsLocked() ([]Record, error) {
+	out := make([]Record, 0, len(i.records))
+	for _, r := range i.records {
+		m, err := i.materializeRecordLocked(r)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	sort.Slice(out, func(a, b int) bool { return out[a].ID < out[b].ID })
+	return out, nil
+}
+
+func (i *HNSWIndex) scoreLocked(qVec []float64, qF32 []float32, r Record, label uint64) float64 {
+	switch i.config.Quantization {
+	case QuantSQ8:
+		if qv, ok := i.sq8[r.ID]; ok {
+			return sq8Distance(i.config.Metric, qF32, qv)
+		}
+	case QuantF32:
+		if label == 0 {
+			label = i.recordLabel[r.ID]
+		}
+		if label != 0 {
+			if v32, err := i.graph.Vector(label); err == nil {
+				return f32Distance(i.config.Metric, qF32, v32)
+			}
+		}
+	}
+	return metricDistance(i.config.Metric, qVec, r.Vector)
+}
+
 func (i *HNSWIndex) Apply(batch []Record) error {
 	if err := validateBatch(batch, i.dimension); err != nil {
 		return err
@@ -101,11 +262,21 @@ func (i *HNSWIndex) applyLocked(batch []Record) error {
 		r := latest[id]
 		old := i.records[id]
 		if !r.Deleted {
+			v32 := graphFloat32Vector(i.config.Metric, r.Vector)
 			i.next++
-			if err := i.graph.Add(i.next, float32Vector(r.Vector)); err != nil {
+			if err := i.graph.Add(i.next, v32); err != nil {
 				return err
 			}
 			i.nodes[i.next] = nodeVersion{r.ID, r.Revision}
+			i.setLiveLabelLocked(id, i.next)
+			if i.config.Quantization == QuantSQ8 {
+				i.sq8[id] = quantizeSQ8Float32(v32)
+			}
+		} else {
+			i.clearLiveLabelLocked(id)
+			if i.sq8 != nil {
+				delete(i.sq8, id)
+			}
 		}
 		i.postings.remove(old)
 		if old.Revision != 0 && !old.Deleted {
@@ -115,9 +286,9 @@ func (i *HNSWIndex) applyLocked(batch []Record) error {
 			i.live++
 		}
 		i.postings.add(r)
-		i.records[id] = cloneRecord(r)
+		i.records[id] = i.storeRecord(r)
 		if i.rebuildDelta != nil {
-			i.rebuildDelta[id] = i.records[id]
+			i.rebuildDelta[id] = cloneRecord(r)
 		}
 		i.epoch++
 	}
@@ -126,7 +297,11 @@ func (i *HNSWIndex) applyLocked(batch []Record) error {
 func (i *HNSWIndex) Snapshot() []Record {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return snapshotRecords(i.records)
+	out, err := i.snapshotRecordsLocked()
+	if err != nil {
+		return snapshotRecords(i.records)
+	}
+	return out
 }
 func snapshotRecords(records map[string]Record) []Record {
 	out := make([]Record, 0, len(records))
@@ -173,6 +348,7 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 	if allowed != nil {
 		matching = len(allowed)
 	}
+	query := graphFloat32Vector(i.config.Metric, q.Vector)
 	exact := func() []Hit {
 		if !returnExactHits {
 			return nil
@@ -183,7 +359,7 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 				return
 			}
 			stats.DistanceComputations++
-			best.offer(candidate{r.ID, r.Revision, l2(q.Vector, r.Vector)}, q.K)
+			best.offer(candidate{r.ID, r.Revision, i.scoreLocked(q.Vector, query, r, 0)}, q.K)
 		}
 		if allowed != nil {
 			for id := range allowed {
@@ -201,16 +377,46 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 		return exact(), stats, nil
 	}
 	stats.Plan = "hnsw"
-	query := float32Vector(q.Vector)
 	ef := i.config.EFSearch
 	if q.EFSearch != 0 {
 		ef = q.EFSearch
 	}
+	var allowBits []uint64
+	if allowed != nil {
+		filterBits := make([]uint64, len(i.liveBits))
+		for id := range allowed {
+			if label, ok := i.recordLabel[id]; ok {
+				filterBits[label>>6] |= 1 << (label & 63)
+			}
+		}
+		allowBits = filterBits
+	} else if len(i.nodes) > i.live {
+		allowBits = i.liveBits
+	}
+	searchEF := ef
+	if allowBits != nil {
+		// hnswlib's filtered searchBaseLayerST stops only once top_candidates.size() == ef
+		// (or the entire graph is visited), so keep searchEF strictly below matching.
+		maxReachable := max(q.K, matching-1)
+		if q.EFSearch != 0 {
+			searchEF = min(ef, maxReachable)
+		} else if allowed != nil {
+			searchEF = min(ef, min(maxReachable, max(q.K*4, matching/4)))
+		} else {
+			searchEF = min(ef, maxReachable)
+		}
+	}
 	limit := min(i.config.MaxCandidates, len(i.nodes))
-	budget := min(limit, max(q.K*4, ef))
+	budget := min(limit, max(q.K*4, searchEF))
+	if allowBits != nil {
+		budget = min(budget, matching)
+		if budget < 1 {
+			budget = 1
+		}
+	}
 	need := min(q.K, matching)
 	for {
-		candidates, computations, err := i.graph.Search(query, budget, ef)
+		candidates, computations, err := i.graph.SearchFiltered(query, budget, searchEF, allowBits)
 		if err != nil {
 			return nil, stats, err
 		}
@@ -229,17 +435,21 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 				}
 			}
 			stats.DistanceComputations++
-			best.offer(candidate{r.ID, r.Revision, l2(q.Vector, r.Vector)}, q.K)
+			best.offer(candidate{r.ID, r.Revision, i.scoreLocked(q.Vector, query, r, node)}, q.K)
 		}
 		if len(best) >= need {
 			return materialize(best, i.records), stats, nil
 		}
-		if budget >= limit {
+		maxBudget := limit
+		if allowBits != nil {
+			maxBudget = min(limit, matching)
+		}
+		if budget >= maxBudget {
 			stats.Plan = "exact-fallback"
 			stats.Fallback = true
 			return exact(), stats, nil
 		}
-		budget = min(limit, budget*2)
+		budget = min(maxBudget, budget*2)
 	}
 }
 func (i *HNSWIndex) NeedsRebuild() bool {
@@ -282,7 +492,11 @@ func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func(
 		i.mu.Unlock()
 		return ErrConflict
 	}
-	records := snapshotRecords(i.records)
+	records, err := i.snapshotRecordsLocked()
+	if err != nil {
+		i.mu.Unlock()
+		return err
+	}
 	// IDs can be ordered by topic/time. A deterministic shuffle avoids building
 	// long runs from one cluster and degrading cross-cluster graph connectivity.
 	rand.New(rand.NewSource(42)).Shuffle(len(records), func(a, b int) { records[a], records[b] = records[b], records[a] })
@@ -362,6 +576,9 @@ func (i *HNSWIndex) replaceGraphLocked(fresh *HNSWIndex) {
 	oldGraph := i.graph
 	i.graph = fresh.graph
 	i.nodes = fresh.nodes
+	i.recordLabel = fresh.recordLabel
+	i.liveBits = fresh.liveBits
+	i.sq8 = fresh.sq8
 	i.postings = fresh.postings
 	i.records = fresh.records
 	i.next = fresh.next

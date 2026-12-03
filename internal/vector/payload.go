@@ -30,7 +30,21 @@ func (p payloadIndex) remove(r Record) {
 }
 
 // Start with the smallest posting, then intersect. Missing field != empty value.
+// For single-field filters, returns the backing posting map directly (read-only
+// under the index lock) to avoid allocating and copying O(matches) map entries.
 func (p payloadIndex) selectIDs(filter map[string]string) map[string]struct{} {
+	if len(filter) == 0 {
+		return nil
+	}
+	if len(filter) == 1 {
+		for field, value := range filter {
+			set := p[field][value]
+			if len(set) == 0 {
+				return map[string]struct{}{}
+			}
+			return set
+		}
+	}
 	var smallest map[string]struct{}
 	for field, value := range filter {
 		set := p[field][value]

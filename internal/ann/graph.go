@@ -39,12 +39,32 @@ func nativeError(p *C.char) error {
 	defer C.free(unsafe.Pointer(p))
 	return errors.New(C.GoString(p))
 }
+const (
+	MetricL2     = "l2"
+	MetricIP     = "ip"
+	MetricCosine = "cosine"
+)
+
 func New(d, m, ef int) (*Graph, error) {
+	return NewWithMetric(d, m, ef, MetricL2)
+}
+
+func NewWithMetric(d, m, ef int, metric string) (*Graph, error) {
 	if d < 1 || d > 4096 || m < 2 || m > 64 || ef < m || ef > 4096 {
 		return nil, errors.New("invalid graph configuration")
 	}
+	var metricCode C.int
+	switch metric {
+	case "", MetricL2:
+		metricCode = 0
+	case MetricIP, MetricCosine:
+		// Cosine uses InnerProductSpace over L2-normalized vectors.
+		metricCode = 1
+	default:
+		return nil, errors.New("unsupported distance metric")
+	}
 	var err *C.char
-	p := C.ann_new(C.int(d), C.int(m), C.int(ef), &err)
+	p := C.ann_new_metric(C.int(d), C.int(m), C.int(ef), metricCode, &err)
 	if e := nativeError(err); e != nil {
 		return nil, e
 	}
@@ -61,14 +81,34 @@ func (g *Graph) Add(id uint64, v []float32) error {
 	return e
 }
 func (g *Graph) Search(v []float32, k, ef int) ([]uint64, int, error) {
+	return g.SearchFiltered(v, k, ef, nil)
+}
+
+// SearchFiltered runs HNSW search with an optional label allowlist bitset.
+// When allowBits is non-nil, only labels with bit (label>>6, label&63) set are
+// eligible for the result set while non-matching nodes remain traversable bridges.
+func (g *Graph) SearchFiltered(v []float32, k, ef int, allowBits []uint64) ([]uint64, int, error) {
 	if len(v) != g.dimension || k < 1 || k > 100000 || ef < 1 || ef > 100000 {
 		return nil, 0, errors.New("invalid search arguments")
 	}
 	ids := make([]uint64, k)
 	var n C.int
 	var count C.uint64_t
-	e := nativeError(C.ann_search(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), C.int(k), C.int(ef), (*C.uint64_t)(unsafe.Pointer(&ids[0])), &n, &count))
+	var bitsPtr *C.uint64_t
+	var words C.uint64_t
+	var emptyWord C.uint64_t
+	if allowBits != nil {
+		if len(allowBits) == 0 {
+			bitsPtr = &emptyWord
+			words = 0
+		} else {
+			bitsPtr = (*C.uint64_t)(unsafe.Pointer(&allowBits[0]))
+			words = C.uint64_t(len(allowBits))
+		}
+	}
+	e := nativeError(C.ann_search_filtered(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), C.int(k), C.int(ef), bitsPtr, words, (*C.uint64_t)(unsafe.Pointer(&ids[0])), &n, &count))
 	runtime.KeepAlive(g.h)
+	runtime.KeepAlive(allowBits)
 	if e != nil {
 		return nil, 0, e
 	}

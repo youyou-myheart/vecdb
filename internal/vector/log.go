@@ -17,8 +17,9 @@ const LogVersion = 1
 const LogBatchSize = 256
 
 type LogEvent struct {
-	Sequence uint64 `json:"sequence"`
-	Record   Record `json:"record"`
+	Sequence      uint64           `json:"sequence"`
+	Record        Record           `json:"record"`
+	PreviousIndex IndexPartitionID `json:"previous_index,omitempty"`
 }
 type LogBatch struct {
 	Events      []LogEvent

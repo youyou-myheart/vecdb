@@ -241,7 +241,7 @@ func OpenClusterService(ctx context.Context, root *Repository, objects ObjectAPI
 		}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	c := &ClusterService{indexPolicy: cfg.IndexPolicy.clone(), cachedRouting: true, localOwnerLeases: true, runCtx: runCtx, consumerRetention: cfg.ConsumerRetention, graphReplication: cfg.IndexReplication == "graph", lastSample: time.Now(), replicas: cfg.Replicas, PartitionedService: &PartitionedService{layout: layout, router: IdentityPartitionRouter{layout}, data: map[DataPartitionID]*Repository{}, indexes: map[IndexPartitionID]PartitionIndex{}, dimension: root.Dimension}, coordinator: &Coordinator{leaseReads: cfg.Routing != nil, holdReleasedLeases: true, failureDomain: cfg.FailureDomain, loadBalance: cfg.Scheduler == "load", balanceCooldown: cfg.BalanceCooldown, root: root, ttl: cfg.LeaseTTL.Milliseconds()}, node: node, objects: objects, token: cfg.Token, root: root, locals: map[IndexPartitionID]*localPartition{}, cancel: cancel, done: make(chan struct{}), client: &http.Client{Timeout: 30 * time.Second}}
+	c := &ClusterService{indexPolicy: cfg.IndexPolicy.clone(), cachedRouting: true, localOwnerLeases: true, runCtx: runCtx, consumerRetention: cfg.ConsumerRetention, graphReplication: cfg.IndexReplication == "graph", lastSample: time.Now(), replicas: cfg.Replicas, PartitionedService: &PartitionedService{layout: layout, router: IdentityPartitionRouter{layout}, data: map[DataPartitionID]*Repository{}, indexes: map[IndexPartitionID]PartitionIndex{}, dimension: root.Dimension}, coordinator: &Coordinator{leaseReads: cfg.Routing != nil, holdReleasedLeases: true, failureDomain: cfg.FailureDomain, loadBalance: cfg.Scheduler == "load", balanceCooldown: cfg.BalanceCooldown, root: root, ttl: cfg.LeaseTTL.Milliseconds()}, node: node, objects: objects, token: cfg.Token, root: root, locals: map[IndexPartitionID]*localPartition{}, cancel: cancel, done: make(chan struct{}), client: newInternalHTTPClient()}
 	if rawGraph {
 		c.coordinator.rawGraph = rawStore.client.(graphRawClient)
 	}
@@ -275,6 +275,7 @@ func OpenClusterService(ctx context.Context, root *Repository, objects ObjectAPI
 		data := *root
 		data.collectionPrefix = root.Prefix
 		data.DataSnapshots = cfg.Routing != nil
+		data.routing = cfg.Routing
 		if count > 1 || cfg.Routing != nil {
 			data.Prefix = fmt.Sprintf("%sdata/%04d/", root.Prefix, b.Data)
 			if e = data.ensureSchema(ctx); e != nil {
@@ -372,6 +373,21 @@ func (c *ClusterService) reconcile(ctx context.Context) {
 		c.worker.Tick(ctx)
 	}
 }
+func newInternalHTTPClient() *http.Client {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 512
+	transport.MaxIdleConnsPerHost = 128
+	transport.MaxConnsPerHost = 256
+	transport.IdleConnTimeout = 90 * time.Second
+	return &http.Client{
+		Timeout:   30 * time.Second,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 func (c *ClusterService) Close() {
 	for _, e := range c.entries() {
 		e.retireReads()

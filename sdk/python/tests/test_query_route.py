@@ -45,11 +45,17 @@ class QueryRoutingTests(unittest.TestCase):
         calls = []
         def search(q, **kwargs):
             calls.append(list(q.index_partitions))
-            n = 4 if len(q.index_partitions) == 3 else 1
-            return messages.SearchResponse(hits=[messages.Hit(id=str(i)) for i in range(n)])
+            hits = []
+            for p in q.index_partitions:
+                if p == 'index-0000':
+                    hits.append(messages.Hit(id='0', revision=1, distance=1.0))
+                elif p == 'index-0002':
+                    for i in range(1, 4):
+                        hits.append(messages.Hit(id=str(i), revision=1, distance=float(i) + 1.0))
+            return messages.SearchResponse(hits=hits)
         c.stub.Search.side_effect = search
         self.assertEqual(len(c.search([0], k=4, filter={'tag': 'x'}).hits), 4)
-        self.assertEqual(calls, [['index-0000', 'index-0001'], ['index-0000', 'index-0001', 'index-0002']])
+        self.assertEqual(calls, [['index-0000', 'index-0001'], ['index-0002']])
         self.assertEqual(c.stub.GetSearchRoutes.call_count, 1)
 
     def test_global_exact_and_explicit_all_do_not_fetch_metadata(self):

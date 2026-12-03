@@ -18,20 +18,41 @@ type clusterObservations struct {
 	admissions, duplicates, rejections                          atomic.Uint64
 }
 
+type metricFamilyText struct {
+	name, kind, help string
+	samples          []string
+}
+
 type metricText struct {
 	strings.Builder
-	seen map[string]bool
+	order    []string
+	families map[string]*metricFamilyText
 }
 
 func (m *metricText) add(name, kind, help, labels string, value any) {
-	if m.seen == nil {
-		m.seen = map[string]bool{}
+	if m.families == nil {
+		m.families = map[string]*metricFamilyText{}
 	}
-	if !m.seen[name] {
-		fmt.Fprintf(&m.Builder, "# HELP %s %s\n# TYPE %s %s\n", name, help, name, kind)
-		m.seen[name] = true
+	f, ok := m.families[name]
+	if !ok {
+		f = &metricFamilyText{name: name, kind: kind, help: help}
+		m.families[name] = f
+		m.order = append(m.order, name)
 	}
-	fmt.Fprintf(&m.Builder, "%s%s %v\n", name, labels, value)
+	f.samples = append(f.samples, fmt.Sprintf("%s%s %v\n", name, labels, value))
+}
+
+func (m *metricText) String() string {
+	var out strings.Builder
+	for _, name := range m.order {
+		f := m.families[name]
+		fmt.Fprintf(&out, "# HELP %s %s\n# TYPE %s %s\n", f.name, f.help, f.name, f.kind)
+		for _, sample := range f.samples {
+			out.WriteString(sample)
+		}
+	}
+	out.WriteString(m.Builder.String())
+	return out.String()
 }
 
 func lag(head, offset uint64) uint64 {

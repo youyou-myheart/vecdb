@@ -63,7 +63,7 @@ func TestDataWALTiKVRecoveryAndDispatch(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		batch.Entries = append(batch.Entries, mutationLogEntry{q.mutation.RequestID, q.digest, rec})
+		batch.Entries = append(batch.Entries, mutationLogEntry{RequestID: q.mutation.RequestID, Digest: q.digest, Record: rec})
 	}
 	value, err := json.Marshal(batch)
 	if err != nil {

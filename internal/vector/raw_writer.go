@@ -91,6 +91,7 @@ func (w *rawShardWriter) accept(batches ...mutationLogBatch) error {
 			delete(w.receipts, e.RequestID)
 			if w.records[e.Record.ID] == e.Record.Revision {
 				delete(w.records, e.Record.ID)
+				delete(w.lastCluster, e.Record.ID)
 			}
 		}
 	}

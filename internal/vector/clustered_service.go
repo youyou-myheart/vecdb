@@ -169,7 +169,9 @@ func (c *ClusterService) SearchContext(ctx context.Context, q Search) ([]Hit, er
 			q.MinVisible = &Token{ID: r.ID, Revision: r.Revision}
 			q.visibilityAll = true
 		} else {
-			q.MinVisible = &Token{ID: r.ID, Revision: r.Revision}
+			// Preserve the caller's requested revision rather than forcing
+			// a wait for newer concurrent updates.
+			q.MinVisible = &Token{ID: r.ID, Revision: q.MinVisible.Revision}
 			q.visibilityIndex, e = c.router.IndexForRecord(c.router.DataForID(r.ID), r)
 			if e != nil {
 				return nil, e

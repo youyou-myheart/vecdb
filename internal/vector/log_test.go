@@ -88,7 +88,7 @@ func TestLogFailureAndBounds(t *testing.T) {
 			case "bad-event":
 				d.data[string(r.logKey(1))] = []byte("bad")
 			case "bad-sequence":
-				seed(d, r.logKey(1), LogEvent{2, Record{ID: "a", Revision: 1, Vector: []float64{0, 0}}})
+				seed(d, r.logKey(1), LogEvent{Sequence: 2, Record: Record{ID: "a", Revision: 1, Vector: []float64{0, 0}}})
 			case "gap":
 				delete(d.data, string(r.logKey(1)))
 			}
@@ -291,7 +291,7 @@ func TestDataLogSchemaUpgrade(t *testing.T) {
 			seed(db, []byte(r.Prefix+"log-head"), tc.legacy)
 			seed(db, []byte(r.Prefix+"log-floor"), tc.floor)
 			for n := tc.floor + 1; n <= tc.last; n++ {
-				seed(db, r.logKey(n), LogEvent{n, Record{ID: "old", Revision: n, Deleted: true}})
+				seed(db, r.logKey(n), LogEvent{Sequence: n, Record: Record{ID: "old", Revision: n, Deleted: true}})
 			}
 			err := r.ensureSchema(ctx)
 			_, legacyExists := db.data[r.Prefix+"log-head"]

@@ -45,7 +45,11 @@ func (i *HNSWIndex) ExportState() (IndexSnapshot, error) {
 	for k, v := range i.nodes {
 		nodes[k] = v
 	}
-	return IndexSnapshot{Format: graphFormat, Dimension: i.dimension, Config: i.config, Records: snapshotRecords(i.records), Nodes: nodes, Next: i.next, Graph: data, GraphState: meta}, nil
+	records, err := i.snapshotRecordsLocked()
+	if err != nil {
+		return IndexSnapshot{}, err
+	}
+	return IndexSnapshot{Format: graphFormat, Dimension: i.dimension, Config: i.config, Records: records, Nodes: nodes, Next: i.next, Graph: data, GraphState: meta}, nil
 }
 func RestoreHNSW(s IndexSnapshot) (*HNSWIndex, error) {
 	if s.Format != graphFormat {
@@ -64,11 +68,13 @@ func RestoreHNSW(s IndexSnapshot) (*HNSWIndex, error) {
 	if err = validateBatch(s.Records, s.Dimension); err != nil {
 		return nil, err
 	}
+	fullRecords := make(map[string]Record, len(s.Records))
 	for _, r := range s.Records {
-		if _, ok := i.records[r.ID]; ok {
+		if _, ok := fullRecords[r.ID]; ok {
 			return nil, errors.New("duplicate snapshot record")
 		}
-		i.records[r.ID] = cloneRecord(r)
+		fullRecords[r.ID] = cloneRecord(r)
+		i.records[r.ID] = i.storeRecord(r)
 		i.postings.add(r)
 		if !r.Deleted {
 			i.live++
@@ -76,7 +82,7 @@ func RestoreHNSW(s IndexSnapshot) (*HNSWIndex, error) {
 	}
 	active := map[string]int{}
 	for key, meta := range s.Nodes {
-		r, ok := i.records[meta.ID]
+		r, ok := fullRecords[meta.ID]
 		if key == 0 || key > s.Next || !ok || meta.Revision == 0 || meta.Revision > r.Revision {
 			return nil, errors.New("invalid graph node mapping")
 		}
@@ -87,12 +93,12 @@ func RestoreHNSW(s IndexSnapshot) (*HNSWIndex, error) {
 			active[r.ID]++
 		}
 	}
-	for id, r := range i.records {
+	for id, r := range fullRecords {
 		if !r.Deleted && active[id] != 1 {
 			return nil, errors.New("live record missing unique graph node")
 		}
 	}
-	if err = validateGraphBytes(s, i.records); err != nil {
+	if err = validateGraphBytes(s, fullRecords); err != nil {
 		return nil, err
 	}
 	if err = i.graph.Import(s.Graph); err != nil {
@@ -108,6 +114,9 @@ func RestoreHNSW(s IndexSnapshot) (*HNSWIndex, error) {
 		i.nodes[k] = v
 	}
 	i.next = s.Next
+	if err = i.rebuildAuxIndexesLocked(); err != nil {
+		return nil, err
+	}
 	success = true
 	return i, nil
 }
@@ -179,13 +188,23 @@ func validateGraphBytes(s IndexSnapshot, records map[string]Record) error {
 			return err
 		}
 		rec := records[meta.ID]
+		var want []float32
+		if !rec.Deleted && rec.Revision == meta.Revision {
+			want = graphFloat32Vector(s.Config.Metric, rec.Vector)
+		}
 		for k := 0; k < s.Dimension; k++ {
 			x := math.Float32frombits(binary.LittleEndian.Uint32(row[dataOffset+uint64(k)*4:]))
 			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) || math.Abs(float64(x)) > 1.01e15 {
 				return errors.New("invalid vector")
 			}
-			if !rec.Deleted && rec.Revision == meta.Revision && x != float32(rec.Vector[k]) {
-				return errors.New("graph/record vector mismatch")
+			if want != nil {
+				if s.Config.Metric == MetricCosine {
+					if math.Abs(float64(x)-float64(want[k])) > 1e-5 {
+						return errors.New("graph/record vector mismatch")
+					}
+				} else if x != want[k] {
+					return errors.New("graph/record vector mismatch")
+				}
 			}
 		}
 	}

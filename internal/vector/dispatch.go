@@ -126,11 +126,19 @@ func (c *ClusterService) completedIn(ctx context.Context, tx dataReader, d DataP
 	return max(legacy, owner.Offset), nil
 }
 
+func (c *ClusterService) eventBelongsTo(e LogEvent, id IndexPartitionID) bool {
+	return e.Record.Deleted || c.layout.Routing.target(e.Record.Vector) == id || e.PreviousIndex == id
+}
+
 func (c *ClusterService) eventTargets(e LogEvent) []IndexPartitionID {
-	if !e.Record.Deleted {
-		return []IndexPartitionID{c.layout.Routing.target(e.Record.Vector)}
+	if e.Record.Deleted {
+		return c.router.QueryIndexes(Search{})
 	}
-	return c.router.QueryIndexes(Search{})
+	dest := c.layout.Routing.target(e.Record.Vector)
+	if e.PreviousIndex != "" && e.PreviousIndex != dest {
+		return []IndexPartitionID{dest, e.PreviousIndex}
+	}
+	return []IndexPartitionID{dest}
 }
 func completedPrefix(events []LogEvent, start uint64, targets func(LogEvent) []IndexPartitionID, commits map[IndexPartitionID]uint64) uint64 {
 	for _, e := range events {
@@ -363,7 +371,23 @@ func (c *ClusterService) dispatchSource(ctx context.Context, id DataPartitionID,
 	// A delete broadcasts to all indexes, so its proof still requires all of them.
 	s.projection.update(c, s.window)
 	targets, byIndex := s.projection.targets, s.projection.byIndex
-	commits, e := c.dispatchCommits(ctx, id, s, targets, byIndex)
+	var head uint64
+	if s.writer != nil {
+		head = s.writer.lease.head.Load()
+	}
+	windowLast := s.window[len(s.window)-1].Sequence
+	mayHaveMore := head > windowLast || (s.writer == nil && len(s.window) >= dispatchBatchSize)
+	// When a slow target pins s.window while newer durable events exist beyond
+	// windowLast, check all configured indexes so healthy targets can read ahead
+	// independently without suffering head-of-line blocking.
+	allTargets := targets
+	if mayHaveMore {
+		allTargets = make([]IndexPartitionID, 0, len(c.layout.Bindings))
+		for _, b := range c.layout.Bindings {
+			allTargets = append(allTargets, b.Index)
+		}
+	}
+	commits, e := c.dispatchCommits(ctx, id, s, allTargets, byIndex)
 	if e != nil {
 		return e
 	}
@@ -383,14 +407,28 @@ func (c *ClusterService) dispatchSource(ctx context.Context, id DataPartitionID,
 		}
 	}
 	var wg sync.WaitGroup
-	errs := make([]error, len(targets))
-	for n, target := range targets {
+	errs := make([]error, len(allTargets))
+	for n, target := range allTargets {
 		// Every event through done has a durable ACK from each of its
 		// destinations, including every index for a broadcast deletion.
 		previous := max(commits[target], done)
-		events := byIndex[target]
-		for len(events) > 0 && events[0].Sequence <= previous {
-			events = events[1:]
+		var events []LogEvent
+		if previous >= windowLast && mayHaveMore {
+			ahead, aheadErr := c.readTargetAhead(ctx, id, s, previous, head)
+			if aheadErr != nil {
+				errs[n] = fmt.Errorf("%s: %w", target, aheadErr)
+				continue
+			}
+			for _, ev := range ahead {
+				if c.eventBelongsTo(ev, target) {
+					events = append(events, ev)
+				}
+			}
+		} else {
+			events = byIndex[target]
+			for len(events) > 0 && events[0].Sequence <= previous {
+				events = events[1:]
+			}
 		}
 		if len(events) == 0 {
 			continue
@@ -433,6 +471,35 @@ func (c *ClusterService) dispatchSource(ctx context.Context, id DataPartitionID,
 	}
 	wg.Wait()
 	return errors.Join(errs...)
+}
+
+// readTargetAhead reads committed events in (after, head] for a healthy target
+// that has already drained the shared s.window while another target is lagging.
+func (c *ClusterService) readTargetAhead(ctx context.Context, id DataPartitionID, s *dataDispatcher, after, head uint64) ([]LogEvent, error) {
+	if s.writer != nil && after >= head {
+		return nil, nil
+	}
+	limit := dispatchBatchSize
+	if s.writer != nil && s.writer.rawWriter == nil && c.token != "" {
+		limit = dispatchLookahead
+	}
+	if s.writer != nil && s.writer.lease.wal != nil {
+		return s.writer.lease.wal.peek(after, head, limit)
+	}
+	tx, err := c.data[id].beginDataRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var knownHead *uint64
+	if s.writer != nil {
+		knownHead = &head
+	}
+	batch, err := c.data[id].dataLog(nil, tx, knownHead, false).ReadCommitted(ctx, shardlog.Window{After: after, Limit: limit, ByteLimit: dispatchBytes})
+	if err != nil {
+		return nil, err
+	}
+	return batch.Events, nil
 }
 func (c *ClusterService) loadDispatchWindow(ctx context.Context, id DataPartitionID, s *dataDispatcher) error {
 	var head uint64
@@ -518,7 +585,7 @@ func (c *ClusterService) dispatchCommits(ctx context.Context, id DataPartitionID
 		commits[target] = proof.through
 		// Old-epoch WAL may already be indexed beyond the durable source
 		// checkpoint. New WAL gets its first delivery without a graph read.
-		recovering := proof.checked.IsZero() && events[target][0].Sequence <= s.recoveryHead
+		recovering := proof.checked.IsZero() && len(events[target]) > 0 && events[target][0].Sequence <= s.recoveryHead
 		stalled := (s.writer.lease == nil || s.writer.lease.wal == nil) && proof.through < proof.offered && time.Since(proof.checked) >= 500*time.Millisecond
 		if recovering || stalled {
 			missing = append(missing, target)
@@ -659,7 +726,7 @@ func (c *ClusterService) validateDeliveryBounds(ctx context.Context, tx transact
 		if e := validateBatch([]Record{event.Record}, c.dimension); e != nil {
 			return e
 		}
-		if !event.Record.Deleted && c.layout.Routing.target(event.Record.Vector) != id {
+		if !c.eventBelongsTo(event, id) {
 			return errors.New("incorrect clustered destination")
 		}
 		last = event.Sequence
@@ -685,7 +752,7 @@ func (c *ClusterService) validateDeliveryEvents(ctx context.Context, tx transact
 	}
 	n := 0
 	for _, event := range b.Events {
-		if !event.Record.Deleted && c.layout.Routing.target(event.Record.Vector) != id {
+		if !c.eventBelongsTo(event, id) {
 			continue
 		}
 		if n >= len(q.Events) || q.Events[n].Sequence != event.Sequence || !sameRecord(q.Events[n].Record, event.Record) {

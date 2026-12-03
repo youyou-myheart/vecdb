@@ -50,7 +50,7 @@ func openIndexService(ctx context.Context, r RepositoryAPI, o ObjectAPI, policy 
 	if e := o.Ensure(ctx); e != nil {
 		return nil, e
 	}
-	idx, err := NewHNSWIndex(r.VectorDimension(), DefaultIndexConfig())
+	idx, err := NewHNSWIndex(r.VectorDimension(), policy.indexConfig())
 	if err != nil {
 		return nil, err
 	}

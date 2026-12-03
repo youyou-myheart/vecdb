@@ -49,7 +49,7 @@ func newGraphServiceWithPolicy(ctx context.Context, r *Repository, o ObjectAPI, 
 	if e := o.Ensure(ctx); e != nil {
 		return nil, e
 	}
-	idx, e := NewHNSWIndex(r.Dimension, DefaultIndexConfig())
+	idx, e := NewHNSWIndex(r.Dimension, policy.indexConfig())
 	if e != nil {
 		return nil, e
 	}

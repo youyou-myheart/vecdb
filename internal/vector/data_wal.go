@@ -56,7 +56,7 @@ func batchRows(prefix string, b mutationLogBatch) (map[string][]byte, error) {
 			return nil, err
 		}
 		seq := b.First + uint64(i)
-		event, err := json.Marshal(LogEvent{seq, e.Record})
+		event, err := json.Marshal(LogEvent{Sequence: seq, Record: e.Record, PreviousIndex: e.PreviousIndex})
 		if err != nil {
 			return nil, err
 		}
@@ -133,7 +133,7 @@ func (m *dataWALMemory) apply(b mutationLogBatch) {
 	defer m.mu.Unlock()
 	for i, entry := range b.Entries {
 		m.latest[entry.Record.ID] = entry.Record
-		m.events = append(m.events, LogEvent{Sequence: b.First + uint64(i), Record: entry.Record})
+		m.events = append(m.events, LogEvent{Sequence: b.First + uint64(i), Record: entry.Record, PreviousIndex: entry.PreviousIndex})
 	}
 }
 
@@ -142,6 +142,35 @@ func (m *dataWALMemory) record(id string) (Record, bool) {
 	defer m.mu.Unlock()
 	record, found := m.latest[id]
 	return cloneRecord(record), found
+}
+
+// peek returns committed events in (after, head] without advancing m.base so
+// healthy targets can read ahead independently while a slow target trails.
+func (m *dataWALMemory) peek(after, head uint64, limit int) ([]LogEvent, error) {
+	m.mu.Lock()
+	if after < m.base || after > head || head-m.base > uint64(len(m.events)) {
+		m.mu.Unlock()
+		return nil, ErrInvalidLogCursor
+	}
+	start := after - m.base
+	count := min(head-after, uint64(limit))
+	events := slices.Clone(m.events[start : start+count])
+	m.mu.Unlock()
+	size := 0
+	for i, event := range events {
+		raw, err := json.Marshal(event)
+		if err != nil {
+			return nil, err
+		}
+		size += len(raw)
+		if size > dispatchBytes {
+			if i == 0 {
+				return nil, errors.New("event exceeds dispatch byte budget")
+			}
+			return events[:i], nil
+		}
+	}
+	return events, nil
 }
 
 func (m *dataWALMemory) window(after, head uint64, limit int) ([]LogEvent, error) {
@@ -320,7 +349,15 @@ func (r *Repository) proposeDataBatch(ctx context.Context, requests []*mutationR
 			return ErrFenced
 		}
 		current := &state.wal.state
-		staged := mutationBatchState{number: current.number, end: current.end, records: make(map[string]uint64, len(requests)), receipts: make(map[string]receipt, len(requests))}
+		state.wal.mu.Lock()
+		latestCopy := make(map[string]Record, len(requests))
+		for _, q := range requests {
+			if rec, ok := state.wal.latest[q.id]; ok {
+				latestCopy[q.id] = rec
+			}
+		}
+		state.wal.mu.Unlock()
+		staged := mutationBatchState{routing: r.routing, latestRecords: latestCopy, number: current.number, end: current.end, records: make(map[string]uint64, len(requests)), receipts: make(map[string]receipt, len(requests))}
 		for _, q := range requests {
 			staged.records[q.id] = current.records[q.id]
 			if ack, ok := current.receipts[q.mutation.RequestID]; ok {

@@ -40,6 +40,7 @@ type Repository struct {
 	DataSnapshots    bool
 	Retain           func(context.Context, transactionAPI, uint64) (uint64, error)
 	Fence            func(context.Context, transactionAPI) error
+	routing          *ClusterRouting
 	collectionPrefix string
 	IndexPrefix      string
 	Client           *txnkv.Client
@@ -246,6 +247,9 @@ func (r *Repository) prepareMutation(id string, m Mutation, deleted bool) (prepa
 	if marshalErr != nil {
 		return preparedMutation{}, marshalErr
 	}
+	if len(body) > dispatchBytes-1024 {
+		return preparedMutation{}, errors.New("mutation exceeds dispatch byte budget")
+	}
 	return preparedMutation{id: id, mutation: m, deleted: deleted, digest: fmt.Sprintf("%x", sha256.Sum256(body)), size: len(body)}, nil
 }
 
@@ -315,7 +319,13 @@ func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q prepared
 		return Record{}, false, errors.New("log sequence exhausted")
 	}
 	sequence := tail.lsn + 1
-	event, _ := json.Marshal(LogEvent{sequence, rec})
+	var prevIndex IndexPartitionID
+	if r.routing != nil && !rec.Deleted && !old.Deleted && old.Revision > 0 && len(old.Vector) == r.Dimension {
+		if oldIdx := r.routing.target(old.Vector); oldIdx != r.routing.target(rec.Vector) {
+			prevIndex = oldIdx
+		}
+	}
+	event, _ := json.Marshal(LogEvent{Sequence: sequence, Record: rec, PreviousIndex: prevIndex})
 	for k, v := range map[string][]byte{string(r.key("record", id)): encoded, string(r.logKey(sequence)): event, string(reqKey): ack} {
 		if e = tx.Set([]byte(k), v); e != nil {
 			return Record{}, false, e

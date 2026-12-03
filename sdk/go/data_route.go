@@ -18,13 +18,14 @@ type dataRoute struct {
 	stale bool
 }
 
-// Route generations are immutable, but a refreshed generation at the same
-// endpoint can share its transport. A timeout must not cause a reconnect storm.
+// Route generations are immutable, and all partitions hosted on the same
+// worker endpoint share a single pooled gRPC transport.
 type dataRouteConnection struct {
-	conn    *grpc.ClientConn
-	stub    pb.VectorStoreClient
-	users   int
-	retired bool
+	endpoint string
+	conn     *grpc.ClientConn
+	stub     pb.VectorStoreClient
+	refs     int // number of active dataRoute entries referencing this link
+	users    int // number of in-flight RPCs using this link
 }
 
 func shardFor(id string, count uint32) uint32 {
@@ -72,20 +73,32 @@ func (c *Client) acquireRoute(ctx context.Context, id string) (*dataRoute, error
 		old.link.users++
 		return old, nil
 	}
-	var link *dataRouteConnection
-	if old != nil && old.route.Endpoint == hint.Endpoint {
-		link = old.link
-	} else {
+	// Never regress to an older epoch from a delayed ResolveWriteRoute reply.
+	if old != nil && hint.Epoch < old.route.Epoch {
+		hint = old.route
+	}
+	if c.links == nil {
+		c.links = make(map[string]*dataRouteConnection)
+	}
+	link := c.links[hint.Endpoint]
+	if link == nil {
 		conn, err := grpc.DialContext(ctx, hint.Endpoint, c.dialOpts...)
 		if err != nil {
 			return nil, err
 		}
-		link = &dataRouteConnection{conn: conn, stub: pb.NewVectorStoreClient(conn)}
+		link = &dataRouteConnection{endpoint: hint.Endpoint, conn: conn, stub: pb.NewVectorStoreClient(conn)}
+		c.links[hint.Endpoint] = link
 	}
-	if old != nil && old.link != link {
-		old.link.retired = true
-		if old.link.users == 0 {
-			old.link.conn.Close()
+	link.refs++
+	if old != nil {
+		old.link.refs--
+		if old.link.refs == 0 {
+			if c.links[old.link.endpoint] == old.link {
+				delete(c.links, old.link.endpoint)
+			}
+			if old.link.users == 0 {
+				old.link.conn.Close()
+			}
 		}
 	}
 	r := &dataRoute{route: hint, link: link}
@@ -103,7 +116,7 @@ func (c *Client) releaseRoute(r *dataRoute, err error) {
 		}
 	}
 	r.link.users--
-	if r.link.retired && r.link.users == 0 {
+	if r.link.refs == 0 && r.link.users == 0 {
 		r.link.conn.Close()
 	}
 }

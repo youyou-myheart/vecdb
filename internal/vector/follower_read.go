@@ -216,7 +216,7 @@ func (c *ClusterService) executeFollowerRead(ctx context.Context, entry *localPa
 	defer cancel()
 	entry.mu.RLock()
 	s := entry.service
-	if s == nil || s.graphReplica == nil || s.graphReplica.input == nil || s.graphReplica.writer == nil {
+	if entry.retired || s == nil || s.graphReplica == nil || s.graphReplica.input == nil || s.graphReplica.writer == nil {
 		entry.mu.RUnlock()
 		return partitionReply{}, ErrFollowerReadUnsupported
 	}

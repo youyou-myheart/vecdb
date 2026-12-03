@@ -7,16 +7,35 @@ import "errors"
 type IndexPolicy struct {
 	ExactThreshold *int
 	Recall         *RecallPolicy
+	Metric         string
+	Quantization   string
 }
 
 func (p IndexPolicy) Validate() error {
 	if p.ExactThreshold != nil && *p.ExactThreshold < 0 {
 		return errors.New("HNSW_EXACT_THRESHOLD must be nonnegative")
 	}
+	if !validMetric(p.Metric) {
+		return errors.New("HNSW_METRIC must be one of l2, ip, cosine")
+	}
+	if !validQuantization(p.Quantization) {
+		return errors.New("HNSW_QUANTIZATION must be one of f64, f32, sq8")
+	}
 	if p.Recall != nil {
 		return p.Recall.Validate()
 	}
 	return nil
+}
+
+func (p IndexPolicy) indexConfig() IndexConfig {
+	cfg := DefaultIndexConfig()
+	if p.Metric != "" && p.Metric != MetricL2 {
+		cfg.Metric = p.Metric
+	}
+	if p.Quantization != "" && p.Quantization != QuantF64 {
+		cfg.Quantization = p.Quantization
+	}
+	return cfg
 }
 
 func (p IndexPolicy) clone() IndexPolicy {

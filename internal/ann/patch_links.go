@@ -69,7 +69,7 @@ func PatchLinks(data []byte) ([]NodeLinks, error) {
 	r.meta()
 	stride, upper := r.meta()
 	count := r.u64()
-	if r.err != nil || stride < 12 || upper < 4 || count > uint64(len(r.data))/44 {
+	if r.err != nil || stride < 12 || upper < 4 || upper > 512<<20 || count > uint64(len(r.data))/44 {
 		return nil, errors.New("invalid graph patch geometry")
 	}
 	out := make([]NodeLinks, 0, int(count))
@@ -80,17 +80,24 @@ func PatchLinks(data []byte) ([]NodeLinks, error) {
 		if r.err != nil {
 			return nil, r.err
 		}
-		if level < 0 || level > 64 || uint64(len(base)) != stride || uint64(len(extra)) != uint64(level)*upper {
+		if level < 0 || level > 64 || uint64(len(base)) != stride || (level == 0 && len(extra) != 0) || (level > 0 && (uint64(len(extra))/uint64(level) != upper || uint64(len(extra))%uint64(level) != 0)) {
 			return nil, errors.New("invalid graph node image")
 		}
 		row := NodeLinks{InternalID: id, Label: binary.LittleEndian.Uint64(base[len(base)-8:]), Layers: make([][]uint32, level+1)}
 		for layer := 0; layer <= int(level); layer++ {
-			b := base
+			b := base[:len(base)-8]
 			if layer > 0 {
 				b = extra[uint64(layer-1)*upper : uint64(layer)*upper]
 			}
 			edges := uint64(binary.LittleEndian.Uint32(b))
-			if edges > (uint64(len(b))-4)/4 {
+			maxEdges := (uint64(len(b)) - 4) / 4
+			if layer == 0 {
+				// Base layer links are at most 2 * upper-layer max edges (maxM0 = 2*maxM).
+				if upperEdges := (upper - 4) / 4; 2*upperEdges < maxEdges {
+					maxEdges = 2 * upperEdges
+				}
+			}
+			if edges > maxEdges {
 				return nil, errors.New("invalid graph adjacency")
 			}
 			row.Layers[layer] = make([]uint32, int(edges))

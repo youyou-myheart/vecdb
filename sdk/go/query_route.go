@@ -152,19 +152,61 @@ func (c *Client) Search(ctx context.Context, request *pb.SearchRequest, opts ...
 			return nil, err
 		}
 	}
-	count := initialFanout(rows, q.K)
+	if len(rows) == 0 {
+		return c.VectorStoreClient.Search(ctx, q, opts...)
+	}
+	start, end := 0, initialFanout(rows, q.K)
+	byID := map[string]*pb.Hit{}
+	var anonymous []*pb.Hit
+	var lastResp *pb.SearchResponse
 	for {
-		if len(rows) > 0 {
-			q.IndexPartitions = nil
-			for _, r := range rows[:count] {
-				q.IndexPartitions = append(q.IndexPartitions, r.id)
-			}
+		q.IndexPartitions = make([]string, 0, end-start)
+		for _, r := range rows[start:end] {
+			q.IndexPartitions = append(q.IndexPartitions, r.id)
 		}
 		out, err := c.VectorStoreClient.Search(ctx, q, opts...)
-		if err != nil || len(rows) == 0 || len(out.Hits) >= int(q.K) || count == len(rows) {
-			return out, err
+		if err != nil {
+			return nil, err
 		}
-		count++
+		lastResp = out
+		if start == 0 && (len(out.Hits) >= int(q.K) || end == len(rows)) {
+			return out, nil
+		}
+		for _, h := range out.Hits {
+			if h.GetId() == "" {
+				anonymous = append(anonymous, h)
+				continue
+			}
+			prev, exists := byID[h.Id]
+			if !exists || h.Revision > prev.Revision || (h.Revision == prev.Revision && h.Distance < prev.Distance) {
+				byID[h.Id] = h
+			}
+		}
+		total := len(byID) + len(anonymous)
+		if total >= int(q.K) || end == len(rows) {
+			merged := make([]*pb.Hit, 0, total)
+			for _, h := range byID {
+				merged = append(merged, h)
+			}
+			merged = append(merged, anonymous...)
+			sort.Slice(merged, func(i, j int) bool {
+				if merged[i].Distance == merged[j].Distance {
+					return merged[i].Id < merged[j].Id
+				}
+				return merged[i].Distance < merged[j].Distance
+			})
+			if len(merged) > int(q.K) {
+				merged = merged[:q.K]
+			}
+			lastResp.Hits = merged
+			return lastResp, nil
+		}
+		step := end - start
+		if step < 1 {
+			step = 1
+		}
+		start = end
+		end = min(len(rows), start+step*2)
 	}
 }
 

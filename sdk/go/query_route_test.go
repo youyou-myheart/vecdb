@@ -58,13 +58,22 @@ func (s *queryTestServer) Search(_ context.Context, q *pb.SearchRequest) (*pb.Se
 	s.mu.Lock()
 	s.calls = append(s.calls, append([]string(nil), q.IndexPartitions...))
 	s.mu.Unlock()
-	n := 1
-	if len(q.IndexPartitions) == 3 || len(q.IndexPartitions) == 0 {
-		n = int(q.K)
-	}
 	out := &pb.SearchResponse{}
-	for i := 0; i < n; i++ {
-		out.Hits = append(out.Hits, &pb.Hit{})
+	if len(q.IndexPartitions) == 0 {
+		for i := 0; i < int(q.K); i++ {
+			out.Hits = append(out.Hits, &pb.Hit{Id: string(rune('a' + i)), Revision: 1, Distance: float64(i)})
+		}
+		return out, nil
+	}
+	for _, p := range q.IndexPartitions {
+		switch p {
+		case "index-0000":
+			out.Hits = append(out.Hits, &pb.Hit{Id: "h0", Revision: 1, Distance: 1.0})
+		case "index-0002":
+			for i := 1; i <= 3; i++ {
+				out.Hits = append(out.Hits, &pb.Hit{Id: string(rune('a' + i)), Revision: 1, Distance: float64(i) + 1.0})
+			}
+		}
 	}
 	return out, nil
 }
@@ -95,7 +104,7 @@ func TestSDKSearchExpandsAndRefreshes(t *testing.T) {
 	backend.mu.Lock()
 	calls := append([][]string(nil), backend.calls...)
 	backend.mu.Unlock()
-	if !reflect.DeepEqual(calls, [][]string{{"index-0000", "index-0001"}, {"index-0000", "index-0001", "index-0002"}}) {
+	if !reflect.DeepEqual(calls, [][]string{{"index-0000", "index-0001"}, {"index-0002"}}) {
 		t.Fatal(calls)
 	}
 	deadline := time.Now().Add(time.Second)

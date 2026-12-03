@@ -30,6 +30,7 @@ func (c *ClusterService) recoverWriterWithLease(ctx context.Context, id DataPart
 		if err != nil {
 			return nil, err
 		}
+		writer.routing = repo.routing
 		state.head.Store(writer.history.end())
 		group.rawWriter = writer
 		return group, nil

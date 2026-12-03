@@ -3,9 +3,10 @@ package vector
 import "errors"
 
 type mutationLogEntry struct {
-	RequestID string `json:"request_id"`
-	Digest    string `json:"digest"`
-	Record    Record `json:"record"`
+	RequestID     string           `json:"request_id"`
+	Digest        string           `json:"digest"`
+	Record        Record           `json:"record"`
+	PreviousIndex IndexPartitionID `json:"previous_index,omitempty"`
 }
 
 // A single atomic KV value contains the complete accepted decision for its
@@ -23,11 +24,41 @@ func (b mutationLogBatch) last() uint64 { return b.First + uint64(len(b.Entries)
 type mutationBatchState struct {
 	// Raw writers keep only unconfirmed decisions in the maps below.
 	// Confirmed decisions already live in the shared WAL history.
-	confirmed *rawShardHistory
-	records   map[string]uint64
-	receipts  map[string]receipt
-	number    uint64
-	end       uint64
+	confirmed     *rawShardHistory
+	routing       *ClusterRouting
+	latestRecords map[string]Record
+	lastCluster   map[string]IndexPartitionID
+	records       map[string]uint64
+	receipts      map[string]receipt
+	number        uint64
+	end           uint64
+}
+
+func (w *mutationBatchState) previousCluster(id string) (IndexPartitionID, error) {
+	if w.routing == nil {
+		return "", nil
+	}
+	if w.lastCluster != nil {
+		if idx, ok := w.lastCluster[id]; ok {
+			return idx, nil
+		}
+	}
+	if w.latestRecords != nil {
+		if prev, ok := w.latestRecords[id]; ok && !prev.Deleted && len(prev.Vector) > 0 {
+			return w.routing.target(prev.Vector), nil
+		}
+	}
+	if w.confirmed != nil {
+		snap := rawShardSnapshot{history: w.confirmed, end: w.confirmed.end()}
+		prev, ok, err := snap.record(id)
+		if err != nil {
+			return "", err
+		}
+		if ok && !prev.Deleted && len(prev.Vector) > 0 {
+			return w.routing.target(prev.Vector), nil
+		}
+	}
+	return "", nil
 }
 
 // The drainer prepares operations in queue order. Projected revisions let the
@@ -66,6 +97,27 @@ func (w *mutationBatchState) prepare(requests []*mutationRequest) ([]mutationRes
 		if err != nil {
 			return nil, mutationLogBatch{}, err
 		}
+		var prevIndex IndexPartitionID
+		if w.routing != nil {
+			if w.lastCluster == nil {
+				w.lastCluster = make(map[string]IndexPartitionID)
+			}
+			if !record.Deleted && revision > 0 {
+				oldIdx, err := w.previousCluster(q.id)
+				if err != nil {
+					return nil, mutationLogBatch{}, err
+				}
+				newIdx := w.routing.target(record.Vector)
+				if oldIdx != "" && oldIdx != newIdx {
+					prevIndex = oldIdx
+				}
+				w.lastCluster[q.id] = newIdx
+			} else if !record.Deleted {
+				w.lastCluster[q.id] = w.routing.target(record.Vector)
+			} else {
+				w.lastCluster[q.id] = ""
+			}
+		}
 		if w.end == ^uint64(0) || w.number == ^uint64(0) {
 			return nil, mutationLogBatch{}, errors.New("data log sequence exhausted")
 		}
@@ -75,7 +127,7 @@ func (w *mutationBatchState) prepare(requests []*mutationRequest) ([]mutationRes
 		w.end++
 		w.records[q.id] = record.Revision
 		w.receipts[q.mutation.RequestID] = receipt{Digest: q.digest, Record: record}
-		batch.Entries = append(batch.Entries, mutationLogEntry{RequestID: q.mutation.RequestID, Digest: q.digest, Record: record})
+		batch.Entries = append(batch.Entries, mutationLogEntry{RequestID: q.mutation.RequestID, Digest: q.digest, Record: record, PreviousIndex: prevIndex})
 		results[i].record = record
 	}
 	if batch.Number != 0 {

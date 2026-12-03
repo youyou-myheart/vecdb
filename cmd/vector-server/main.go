@@ -196,6 +196,7 @@ func main() {
 	if cluster != nil {
 		handler = cluster.WrapHandler(handler)
 	}
+	var rpcDone chan struct{}
 	if listener != nil {
 		backend, ok := service.(rpcserver.Backend)
 		if !ok {
@@ -218,7 +219,9 @@ func main() {
 				cancel()
 			}
 		}()
+		rpcDone = make(chan struct{})
 		go func() {
+			defer close(rpcDone)
 			<-ctx.Done()
 			done := make(chan struct{})
 			go func() { rpc.GracefulStop(); close(done) }()
@@ -231,7 +234,9 @@ func main() {
 		log.Printf("gRPC listening on %s", listener.Addr())
 	}
 	server := &http.Server{Addr: env("LISTEN_ADDR", "127.0.0.1:18090"), Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second}
+	httpDone := make(chan struct{})
 	go func() {
+		defer close(httpDone)
 		<-ctx.Done()
 		c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -239,6 +244,13 @@ func main() {
 	}()
 	log.Printf("listening on %s; HNSW with exact fallback", server.Addr)
 	if e = server.ListenAndServe(); e != nil && !errors.Is(e, http.ErrServerClosed) {
+		cancel()
 		log.Fatal(e)
+	}
+	// Wait for both graceful HTTP shutdown and gRPC GracefulStop to finish
+	// draining in-flight requests before deferred closes run.
+	<-httpDone
+	if rpcDone != nil {
+		<-rpcDone
 	}
 }

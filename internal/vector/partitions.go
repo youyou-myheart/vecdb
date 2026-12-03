@@ -282,6 +282,8 @@ func (p *PartitionedService) SearchContext(ctx context.Context, q Search) ([]Hit
 			return nil, e
 		}
 	}
+	searchCtx, cancelSearch := context.WithCancel(ctx)
+	defer cancelSearch()
 	for j, id := range ids {
 		wg.Add(1)
 		go func(j int, id IndexPartitionID) {
@@ -289,6 +291,7 @@ func (p *PartitionedService) SearchContext(ctx context.Context, q Search) ([]Hit
 			index, ok := p.indexes[id]
 			if !ok {
 				errs[j] = ErrPartitionUnavailable
+				cancelSearch()
 				return
 			}
 			local := q
@@ -298,9 +301,12 @@ func (p *PartitionedService) SearchContext(ctx context.Context, q Search) ([]Hit
 			if searcher, ok := index.(interface {
 				SearchContext(context.Context, Search) ([]Hit, error)
 			}); ok {
-				results[j], errs[j] = searcher.SearchContext(ctx, local)
+				results[j], errs[j] = searcher.SearchContext(searchCtx, local)
 			} else {
 				results[j], errs[j] = index.Search(local)
+			}
+			if errs[j] != nil {
+				cancelSearch()
 			}
 		}(j, id)
 	}
@@ -322,6 +328,16 @@ func (p *PartitionedService) SearchContext(ctx context.Context, q Search) ([]Hit
 		all = append(all, results[j]...)
 	}
 	all = deduplicateHits(all)
+	if q.MinVisible != nil {
+		filtered := all[:0]
+		for _, h := range all {
+			if h.ID == q.MinVisible.ID && h.Revision < q.MinVisible.Revision {
+				continue
+			}
+			filtered = append(filtered, h)
+		}
+		all = filtered
+	}
 	sort.Slice(all, func(a, b int) bool {
 		if all[a].Distance == all[b].Distance {
 			return all[a].ID < all[b].ID

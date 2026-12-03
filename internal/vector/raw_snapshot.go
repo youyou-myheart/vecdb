@@ -212,7 +212,7 @@ func marshalRawEvent(snap *rawShardSnapshot, seq uint64) ([]byte, error) {
 	if !ok {
 		return nil, tikverr.ErrNotExist
 	}
-	return json.Marshal(LogEvent{Sequence: seq, Record: entry.Record})
+	return json.Marshal(LogEvent{Sequence: seq, Record: entry.Record, PreviousIndex: entry.PreviousIndex})
 }
 
 func formatRawLogSequence(seq uint64) string { return fmt.Sprintf("%020d", seq) }

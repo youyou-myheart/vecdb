@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"example.com/vector-storage/internal/vector"
@@ -296,8 +297,9 @@ func newHandler(repo recordAPI, service searchAPI, dim int, token, namespace str
 		}
 		reply(w, 200, m)
 	})
+	expectedAuth := []byte("Bearer " + token)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer "+token {
+		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expectedAuth) != 1 {
 			reply(w, 401, map[string]string{"error": "unauthorized"})
 			return
 		}

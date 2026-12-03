@@ -52,30 +52,34 @@ func (c *ClusterService) remove(entry *localPartition) {
 	entry.mu.RLock()
 	if entry.service != nil && entry.service.graphReplica != nil && entry.service.graphReplica.writer != nil {
 		entry.service.graphReplica.writer.retire()
-		g := entry.service.graphReplica
-		g.viewMu.RLock()
-		q := g.followerReads
-		g.viewMu.RUnlock()
+	}
+	entry.mu.RUnlock()
+	// Retire outside the heartbeat loop. Mark entry.retired under write lock
+	// first so no concurrent executeFollowerRead can lazily spawn a new queue,
+	// then close any existing followerReadQueue without holding entry.mu before
+	// freeing native memory once all in-flight operations end.
+	go func() {
+		defer c.retirementWG.Done()
+		var q *followerReadQueue
+		entry.mu.Lock()
+		entry.retired = true
+		if entry.service != nil && entry.service.graphReplica != nil {
+			g := entry.service.graphReplica
+			g.viewMu.Lock()
+			q = g.followerReads
+			g.followerReads = nil
+			if g.appliedChange != nil {
+				close(g.appliedChange)
+				g.appliedChange = nil
+			}
+			g.viewMu.Unlock()
+		}
+		entry.mu.Unlock()
 		if q != nil {
 			q.close()
 		}
-	}
-	entry.mu.RUnlock()
-	// Retire outside the heartbeat loop. Every user of the local graph holds
-	// entry.mu.RLock, so native memory is freed only after in-flight operations end.
-	go func() {
-		defer c.retirementWG.Done()
 		entry.mu.Lock()
-		entry.retired = true
 		if entry.service != nil {
-			if g := entry.service.graphReplica; g != nil {
-				g.viewMu.Lock()
-				if g.appliedChange != nil {
-					close(g.appliedChange)
-					g.appliedChange = nil
-				}
-				g.viewMu.Unlock()
-			}
 			entry.service.Index.mu.Lock()
 			entry.service.Index.graph.Close()
 			entry.service.Index.mu.Unlock()
@@ -148,7 +152,23 @@ func (c *ClusterService) load(ctx context.Context, b PartitionBinding, entry *lo
 	service.publisherTerm = func() (uint64, bool) { return c.indexMaintenanceTerm(entry) }
 	entry.service = service
 	entry.mu.Unlock()
-	if renewed, started, updateErr := c.coordinator.renewOwner(ctx, entry.owner, true); errors.Is(updateErr, ErrFenced) {
+	var initReport func(*Ownership)
+	if service.graphReplica != nil {
+		g := service.graphReplica
+		g.viewMu.RLock()
+		graphPos := g.position
+		g.viewMu.RUnlock()
+		initReport = func(o *Ownership) {
+			if graphPos.DataOffset < o.Offset || o.GraphPosition != nil && graphPos.Sequence < o.GraphPosition.Sequence {
+				return
+			}
+			o.Offset = graphPos.DataOffset
+			o.GraphPosition = &graphPos
+			o.Phase, o.LastError = "Ready", ""
+		}
+	}
+	started := time.Now()
+	if renewed, updateErr := c.coordinator.update(ctx, entry.owner, true, false, initReport); errors.Is(updateErr, ErrFenced) {
 		c.remove(entry)
 	} else if updateErr == nil {
 		entry.grantReadLease(started, renewed, time.Duration(c.coordinator.ttl)*time.Millisecond)

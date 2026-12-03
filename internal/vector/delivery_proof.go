@@ -63,8 +63,9 @@ func (c *ClusterService) signRawDelivery(id IndexPartitionID, q Delivery, b *mut
 		if !ok {
 			return nil, errors.New("missing WAL entry for delivery proof")
 		}
-		if entry.Record.Deleted || c.layout.Routing.target(entry.Record.Vector) == id {
-			events = append(events, LogEvent{Sequence: n + 1, Record: entry.Record})
+		ev := LogEvent{Sequence: n + 1, Record: entry.Record, PreviousIndex: entry.PreviousIndex}
+		if c.eventBelongsTo(ev, id) {
+			events = append(events, ev)
 		}
 	}
 	return c.deliveryMAC(id, q, events)

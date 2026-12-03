@@ -10,6 +10,82 @@ import (
 
 var ErrNotVisible = errors.New("visibility token not reached")
 
+const (
+	MetricL2     = "l2"
+	MetricIP     = "ip"
+	MetricCosine = "cosine"
+
+	QuantNone = ""
+	QuantF64  = "f64"
+	QuantF32  = "f32"
+	QuantSQ8  = "sq8"
+)
+
+func normalizeMetric(m string) string {
+	if m == "" {
+		return MetricL2
+	}
+	return m
+}
+
+func validMetric(m string) bool {
+	return m == "" || m == MetricL2 || m == MetricIP || m == MetricCosine
+}
+
+func validQuantization(q string) bool {
+	return q == QuantNone || q == QuantF64 || q == QuantF32 || q == QuantSQ8
+}
+
+func isCompactQuantization(q string) bool {
+	return q == QuantF32 || q == QuantSQ8
+}
+
+func metricDistance(metric string, a, b []float64) float64 {
+	switch metric {
+	case MetricIP:
+		var dot float64
+		for j, x := range a {
+			dot += x * b[j]
+		}
+		return 1.0 - dot
+	case MetricCosine:
+		var dot, na, nb float64
+		for j, x := range a {
+			y := b[j]
+			dot += x * y
+			na += x * x
+			nb += y * y
+		}
+		if na == 0 || nb == 0 {
+			return 1.0
+		}
+		return 1.0 - dot/(math.Sqrt(na)*math.Sqrt(nb))
+	default:
+		return l2(a, b)
+	}
+}
+
+func graphFloat32Vector(metric string, v []float64) []float32 {
+	out := make([]float32, len(v))
+	if metric == MetricCosine {
+		var norm float64
+		for _, x := range v {
+			norm += x * x
+		}
+		if norm > 0 {
+			inv := 1.0 / math.Sqrt(norm)
+			for j, x := range v {
+				out[j] = float32(x * inv)
+			}
+			return out
+		}
+	}
+	for j, x := range v {
+		out[j] = float32(x)
+	}
+	return out
+}
+
 func ValidateVector(v []float64, dimension int) error {
 	if len(v) != dimension {
 		return errors.New("vector dimension mismatch")
@@ -49,9 +125,16 @@ type ExactIndex struct {
 	mu        sync.RWMutex
 	records   map[string]Record
 	dimension int
+	metric    string
 }
 
 func NewIndex(d int) *ExactIndex { return &ExactIndex{records: map[string]Record{}, dimension: d} }
+func NewExactIndexWithMetric(d int, metric string) (*ExactIndex, error) {
+	if !validMetric(metric) {
+		return nil, errors.New("unsupported distance metric")
+	}
+	return &ExactIndex{records: map[string]Record{}, dimension: d, metric: metric}, nil
+}
 func (i *ExactIndex) Apply(batch []Record) error {
 	if err := validateBatch(batch, i.dimension); err != nil {
 		return err
@@ -97,7 +180,7 @@ func (i *ExactIndex) Search(q Search) ([]Hit, error) {
 		if r.Deleted || !matches(r, q.Filter) {
 			continue
 		}
-		best.offer(candidate{r.ID, r.Revision, l2(q.Vector, r.Vector)}, q.K)
+		best.offer(candidate{r.ID, r.Revision, metricDistance(i.metric, q.Vector, r.Vector)}, q.K)
 	}
 	out := materialize(best, i.records)
 

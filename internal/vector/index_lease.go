@@ -201,13 +201,21 @@ func (g *graphReplica) refreshLease(ctx context.Context, plan ReplicaPlan) (err 
 	defer w.mu.Unlock()
 	if w.lease.Generation != grant.Generation {
 		// Old-token operations reject the newly confirmed generation until
-		// the old append exits and recovery can install its base.
+		// the old append exits and recovery can install its base. If w.op is
+		// busy right now, stash pendingGrant so the next syncLeased adopts it
+		// immediately instead of locking out the publisher until the next tick.
 		if !w.op.TryLock() {
-			return ErrConflict
+			if w.pendingGrant == nil || grant.Generation >= w.pendingGrant.Generation {
+				cp := grant
+				w.pendingGrant = &cp
+			}
+			defer g.input.notify()
+			return nil
 		}
 		defer w.op.Unlock()
 		defer g.input.notify()
 	}
+	w.pendingGrant = nil
 	w.adoptGrantLocked(grant)
 	return nil
 }
