@@ -42,6 +42,7 @@ func (j graphJournal) Prune(ctx context.Context, r *Repository, limit int) (Grap
 		end = h.Floor.Sequence + uint64(limit)
 	}
 	pos := h.Floor
+	var rawDelete [][]byte
 	for n := pos.Sequence; n < end; {
 		n++
 		var entry GraphEntry
@@ -54,7 +55,9 @@ func (j graphJournal) Prune(ctx context.Context, r *Repository, limit int) (Grap
 		if e = j.retireObject(ctx, tx, r, entry.Object); e != nil {
 			return h.Floor, e
 		}
-		if _, raw := j.rawStreamAt(h, n); !raw {
+		if stream, raw := j.rawStreamAt(h, n); raw {
+			rawDelete = append(rawDelete, stream.Key(n))
+		} else {
 			if e = tx.Delete(j.stream().Key(n)); e != nil {
 				return h.Floor, e
 			}
@@ -79,9 +82,25 @@ func (j graphJournal) Prune(ctx context.Context, r *Repository, limit int) (Grap
 		return pos, nil
 	}
 	h.Floor = pos
-	h.RawSealed = slices.DeleteFunc(h.RawSealed, func(run graphRawRun) bool { return run.Through <= pos.Sequence })
+	h.RawSealed = slices.DeleteFunc(h.RawSealed, func(run graphRawRun) bool {
+		if run.Through <= pos.Sequence {
+			rawDelete = append(rawDelete, j.rawFenceKey(run.ID))
+			return true
+		}
+		return false
+	})
 	if e = putJSON(tx, j.key("head"), h); e != nil {
 		return pos, e
 	}
-	return pos, tx.Commit(ctx)
+	if e = tx.Commit(ctx); e != nil {
+		return h.Floor, e
+	}
+	// Delete pruned RawKV graph entries and sealed-run fence keys only after
+	// the new Floor has durably committed in TxnKV.
+	if len(rawDelete) > 0 && j.c.rawGraph != nil {
+		if err := j.c.rawGraph.BatchDelete(ctx, rawDelete); err != nil {
+			return pos, err
+		}
+	}
+	return pos, nil
 }

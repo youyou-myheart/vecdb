@@ -90,6 +90,18 @@ func (f *fakeRawData) BatchGet(ctx context.Context, keys [][]byte) ([][]byte, er
 	return values, nil
 }
 
+func (f *fakeRawData) BatchDelete(ctx context.Context, keys [][]byte) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	f.mu.Lock()
+	for _, k := range keys {
+		delete(f.data, string(k))
+	}
+	f.mu.Unlock()
+	return nil
+}
+
 func (f *fakeRawData) Close() error { return nil }
 
 const rawTestNamespace = "raw-test/"
@@ -216,7 +228,7 @@ func TestRawBatchAndReplayNeedNoPublicationIO(t *testing.T) {
 	if snapshot, ok := store.localSnapshot(repo.Prefix); !ok || snapshot.end != 1 {
 		t.Fatal("missing confirmed owner view")
 	}
-	if calls.Load() != 0 || writes.Load() != 1 || probe.heads != 0 || probe.batches != 0 {
+	if calls.Load() != 0 || writes.Load() != 1 || probe.heads != 1 || probe.batches != 0 {
 		t.Fatalf("one write and replay: %d BatchPut, %d CAS, %d head reads, %d WAL reads", writes.Load(), calls.Load(), probe.heads, probe.batches)
 	}
 	group.close()
@@ -252,8 +264,8 @@ func TestRawLateOldBatchCannotChangeSealedPrefix(t *testing.T) {
 	}
 	next := newRawDataStore(client, rawTestNamespace)
 	successor := rawTestRecover(t, ctx, next, repo, rawTestOwner(0, 2))
-	if _, err := writer.write(ctx, late); err != nil {
-		t.Fatal(err)
+	if _, err := writer.write(ctx, late); !errors.Is(err, ErrFenced) {
+		t.Fatalf("stale writer was not fenced after takeover: %v", err)
 	}
 	rawTestAccept(t, ctx, successor, rawTestRequest(t, repo, "bob", "two"))
 	snapshot, err := next.snapshot(ctx, repo.Prefix)

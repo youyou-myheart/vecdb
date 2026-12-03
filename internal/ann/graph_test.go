@@ -1,6 +1,8 @@
 package ann
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -112,4 +114,27 @@ func TestConcurrentQueryLocalState(t *testing.T) {
 		}(ef, count, want)
 	}
 	wg.Wait()
+}
+
+func TestExportFailsWhenSaveIndexCannotWrite(t *testing.T) {
+	g, err := New(2, 16, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.Close()
+	if err = g.Add(1, []float32{1, 2}); err != nil {
+		t.Fatal(err)
+	}
+	// Point TMPDIR at a regular file so CreateTemp/saveIndex cannot write;
+	// also test saveIndex error reporting directly via read-only directory.
+	dir := t.TempDir()
+	ro := filepath.Join(dir, "ro")
+	if err = os.Mkdir(ro, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(ro, 0o700)
+	t.Setenv("TMPDIR", ro)
+	if _, err = g.Export(); err == nil {
+		t.Fatal("expected Export to fail when temp directory is unwritable")
+	}
 }

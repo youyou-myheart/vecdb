@@ -61,10 +61,6 @@ func (c *ClusterService) readSearchRoutes(ctx context.Context) (_ ClusterStatus,
 	if err != nil {
 		return ClusterStatus{}, err
 	}
-	owners, err := scanRouteJSON[Ownership](ctx, tx, c.root.Prefix+"cluster/owners/", 4096)
-	if err != nil {
-		return ClusterStatus{}, err
-	}
 	// Plans are keyed by index, not self-identifying. Derive logical IDs from
 	// serving replica IDs and keep only immutable configured index partitions.
 	allowed := map[IndexPartitionID]bool{}
@@ -93,11 +89,36 @@ func (c *ClusterService) readSearchRoutes(ctx context.Context) (_ ClusterStatus,
 		}
 	}
 	now := txnMillis(tx)
-	for _, o := range owners {
+	ownerPrefix := c.root.Prefix + "cluster/owners/"
+	it, err := tx.Iter([]byte(ownerPrefix), []byte(ownerPrefix+"\xff"))
+	if err != nil {
+		return ClusterStatus{}, err
+	}
+	defer it.Close()
+	liveOwners, scannedOwners := 0, 0
+	for it.Valid() {
+		if err = ctx.Err(); err != nil {
+			return ClusterStatus{}, err
+		}
+		scannedOwners++
+		if scannedOwners > 65536 {
+			return ClusterStatus{}, errors.New("route registry scan limit")
+		}
+		var o Ownership
+		if err = json.Unmarshal(it.Value(), &o); err != nil {
+			return ClusterStatus{}, err
+		}
+		if err = it.Next(); err != nil {
+			return ClusterStatus{}, err
+		}
 		id := IndexPartitionID(strings.SplitN(string(o.Partition), "~", 2)[0])
 		n, exists := nodeByID[o.Node]
 		if !o.Ready || o.Expires <= now || !exists || n.Session != o.Session {
 			continue
+		}
+		liveOwners++
+		if liveOwners > 4096 {
+			return ClusterStatus{}, errors.New("route registry limit")
 		}
 		if strings.HasPrefix(string(o.Partition), "data-") {
 			for d := range c.data {

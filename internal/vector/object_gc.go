@@ -13,6 +13,24 @@ type trackedObject struct {
 	State       string   `json:"state"`
 	Expires     int64    `json:"expires_ms"`
 	NextAttempt int64    `json:"next_attempt_ms"`
+	Attempts    int      `json:"attempts,omitempty"`
+}
+
+func gcRetryDelayMS(attempts int) int64 {
+	switch {
+	case attempts <= 0:
+		return 60 * 1000 // 1m
+	case attempts == 1:
+		return 5 * 60 * 1000 // 5m
+	case attempts == 2:
+		return 30 * 60 * 1000 // 30m
+	case attempts == 3:
+		return 6 * 60 * 60 * 1000 // 6h
+	case attempts == 4:
+		return 24 * 60 * 60 * 1000 // 24h
+	default:
+		return 7 * 24 * 60 * 60 * 1000 // 7d
+	}
 }
 
 func (j graphJournal) objectKey(m Manifest) []byte { return j.key("objects/" + m.Generation) }
@@ -68,6 +86,9 @@ func (j graphJournal) adoptObject(ctx context.Context, tx transactionAPI, m Mani
 	return putJSON(tx, j.objectKey(m), o)
 }
 func (j graphJournal) retireObject(ctx context.Context, tx transactionAPI, r *Repository, m Manifest) error {
+	return j.retireObjectAt(ctx, tx, r, m, 0)
+}
+func (j graphJournal) retireObjectAt(ctx context.Context, tx transactionAPI, r *Repository, m Manifest, nextAttempt int64) error {
 	if m.Key == "" {
 		return nil
 	}
@@ -83,7 +104,8 @@ func (j graphJournal) retireObject(ctx context.Context, tx transactionAPI, r *Re
 		return errors.New("invalid object retirement")
 	}
 	o.State = "garbage"
-	o.NextAttempt = 0
+	o.NextAttempt = nextAttempt
+	o.Attempts = 0
 	return putJSON(tx, j.objectKey(m), o)
 }
 
@@ -141,7 +163,8 @@ func (j graphJournal) CollectObjects(ctx context.Context, r *Repository, o graph
 			object.State = "garbage"
 		}
 		if object.State == "garbage" && object.NextAttempt <= now {
-			object.NextAttempt = now + 60000
+			object.NextAttempt = now + gcRetryDelayMS(object.Attempts)
+			object.Attempts++
 			if e = putJSON(tx, key, object); e != nil {
 				return e
 			}
@@ -167,12 +190,14 @@ func (j graphJournal) CollectObjects(ctx context.Context, r *Repository, o graph
 	if e = tx.Commit(ctx); e != nil {
 		return e
 	}
-	// Only persisted garbage markers can authorize deletion. Failure leaves the
-	// tombstone eligible for another sweep after the retry interval.
+	// Only persisted garbage markers can authorize deletion. Attempt every
+	// key in the batch so a single transient S3 failure does not defer
+	// remaining deletions whose NextAttempt already advanced.
+	var errs []error
 	for _, key := range remove {
-		if e = o.removeObject(ctx, key); e != nil {
-			return e
+		if err := o.removeObject(ctx, key); err != nil {
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

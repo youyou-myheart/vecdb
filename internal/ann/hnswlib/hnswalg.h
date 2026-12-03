@@ -690,7 +690,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
     void saveIndex(const std::string &location) {
-        std::ofstream output(location, std::ios::binary);
+        std::ofstream output(location, std::ios::binary | std::ios::trunc);
+        if (!output.is_open()) {
+            throw std::runtime_error("Cannot open file for saving index");
+        }
+        output.exceptions(std::ofstream::failbit | std::ofstream::badbit);
         std::streampos position;
 
         writeBinaryPOD(output, offsetLevel0_);
@@ -716,7 +720,11 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
             if (linkListSize)
                 output.write(linkLists_[i], linkListSize);
         }
+        output.flush();
         output.close();
+        if (!output) {
+            throw std::runtime_error("Failed to write index file");
+        }
     }
 
 

@@ -68,10 +68,12 @@ func (h *Handle) Retire() {
 	h.mu.Unlock()
 }
 
-// ActiveTerm reads the state published by the control loop and expiry timer.
+// ActiveTerm reports whether term is currently held and its local monotonic
+// deadline has not elapsed. Checking the monotonic clock guards against GC
+// pauses or scheduling delays across Deadline before the timer callback runs.
 func (h *Handle) ActiveTerm(term uint64) bool {
-	s := h.current.Load()
-	return s != nil && s.Epoch == term
+	s, ok := h.Snapshot()
+	return ok && s.Epoch == term
 }
 
 // Snapshot returns the current grant only while its local monotonic deadline

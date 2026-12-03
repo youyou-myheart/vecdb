@@ -39,6 +39,9 @@ func TestExpiredSnapshotFailsWithoutAnotherTick(t *testing.T) {
 	if h.InLeaderLease(&epoch) || epoch != 7 {
 		t.Fatal("expired lease admitted an operation", epoch)
 	}
+	if h.ActiveTerm(1) {
+		t.Fatal("ActiveTerm admitted an expired snapshot before timer callback")
+	}
 }
 
 func TestControlTimerWithdrawsTermAndPreservesGrantOrder(t *testing.T) {

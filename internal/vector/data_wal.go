@@ -346,6 +346,12 @@ func (r *Repository) proposeDataBatch(ctx context.Context, requests []*mutationR
 			return err
 		}
 		defer tx.Rollback()
+		// Verify the transaction StartTS precedes lease expiry in PD time so a
+		// delayed or clock-skewed writer cannot start past a successor's
+		// recovery tombstone on the next WAL slot.
+		if _, err = state.grantForTransaction(tikvTransaction{tx}, state.owner.Epoch); err != nil {
+			return err
+		}
 		if err = r.dataLog(&state.Node, tikvTransaction{tx}, nil, false).Propose(ctx, state.owner.Epoch, shardlog.Slot{Sequence: b.Number, Value: raw}); err != nil {
 			return fmt.Errorf("data WAL append not confirmed: %w", err)
 		}

@@ -2,6 +2,7 @@ package vector
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -50,13 +51,38 @@ func (b *mutationGroup) drainRaw(ctx context.Context, batch []*mutationRequest) 
 			return
 		}
 		if len(pending) > 0 && pending[0].ready() {
-			if err := b.confirmRawWrite(ctx, epoch, pending[0]); err != nil {
-				b.failRawWrites(err, batch, pending)
-				return
+			// Coalesce one server-side RawKV fence check across the entire
+			// contiguous ready prefix. Because every ready batch finished its
+			// BatchPut before verifyFence starts, a single Get(headKey) proves
+			// linearizability for all ready batches simultaneously.
+			readyCount := 0
+			needsFence := false
+			for readyCount < len(pending) && pending[readyCount].ready() {
+				if pending[readyCount].confirmed > 0 {
+					needsFence = true
+				}
+				readyCount++
 			}
-			copy(pending, pending[1:])
-			pending[len(pending)-1] = nil
-			pending = pending[:len(pending)-1]
+			if needsFence {
+				fenceCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				err := b.rawWriter.verifyFence(fenceCtx)
+				cancel()
+				if err != nil {
+					b.failRawWrites(err, batch, pending)
+					return
+				}
+			}
+			for i := 0; i < readyCount; i++ {
+				if err := b.confirmRawWrite(ctx, epoch, pending[i]); err != nil {
+					b.failRawWrites(err, batch, pending[i:])
+					return
+				}
+			}
+			copy(pending, pending[readyCount:])
+			for i := len(pending) - readyCount; i < len(pending); i++ {
+				pending[i] = nil
+			}
+			pending = pending[:len(pending)-readyCount]
 			continue
 		}
 		var queueChanged <-chan struct{}
@@ -171,10 +197,13 @@ func (b *mutationGroup) writeRawBatch(ctx context.Context, work *rawPendingWrite
 	measure := b.metrics.track("data_group_commit", b.partition)
 	group := shardlog.Open(&b.lease.Node, func(ctx context.Context, slots []mutationLogBatch) error {
 		var err error
-		work.confirmed, err = b.rawWriter.write(ctx, slots...)
+		work.confirmed, err = b.rawWriter.writeUnfenced(ctx, slots...)
 		return err
 	}, dataLogReader{repo: b.repo})
 	work.err = logStorageError(group.Propose(callCtx, b.lease.owner.Epoch, work.batches))
+	if errors.Is(work.err, ErrFenced) {
+		work.confirmed = 0
+	}
 	measure(&work.err)
 	b.metrics.observeBatch("data_commit", b.partition, len(work.requests), work.err)
 }

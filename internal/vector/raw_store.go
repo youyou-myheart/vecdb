@@ -18,6 +18,7 @@ import (
 type rawDataClient interface {
 	Get(context.Context, []byte) ([]byte, error)
 	BatchPut(context.Context, [][]byte, [][]byte) error
+	BatchDelete(context.Context, [][]byte) error
 	CompareAndSwap(context.Context, []byte, []byte, []byte) ([]byte, bool, error)
 	BatchGet(context.Context, [][]byte) ([][]byte, error)
 	Close() error
@@ -31,6 +32,13 @@ func (c tikvRawDataClient) Get(ctx context.Context, key []byte) ([]byte, error) 
 
 func (c tikvRawDataClient) BatchPut(ctx context.Context, keys, values [][]byte) error {
 	return c.Client.BatchPut(ctx, keys, values)
+}
+
+func (c tikvRawDataClient) BatchDelete(ctx context.Context, keys [][]byte) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	return c.Client.BatchDelete(ctx, keys)
 }
 
 func (c tikvRawDataClient) CompareAndSwap(ctx context.Context, key, old, next []byte) ([]byte, bool, error) {

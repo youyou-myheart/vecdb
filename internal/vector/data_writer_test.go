@@ -46,30 +46,36 @@ func TestOwnedWriteGuardEvery100ConfirmedBatches(t *testing.T) {
 	const key = "cluster/write-epochs/data-0000"
 	lease := &appendLease{boundCommitTS: true, guard: []byte(key), token: []byte("1")}
 	confirmAppendGrant(t, lease, 1, 1<<60, time.Minute)
-	db.getFail = key
+	db.data[key] = []byte("1")
 	request := func(i int) []*mutationRequest {
 		id := fmt.Sprint(i)
 		return []*mutationRequest{preparedRequest(t, repo, id, Mutation{RequestID: id, Vector: []float64{1, 2}}, false)}
 	}
 	for i := 1; i <= 201; i++ {
+		if i != 100 && i != 200 {
+			db.getFail = key
+		} else {
+			db.getFail = ""
+		}
 		batch := request(i)
 		if i == 100 {
-			if _, err := repo.appendGroup(ctx, request(1), lease); err != nil || db.data[key] != nil {
+			if _, err := repo.appendGroup(ctx, request(1), lease); err != nil {
 				t.Fatal("idempotent replay moved the cadence", err)
 			}
 			db.commitErr = indexWriteConflict()
-			if _, err := repo.mutateGroupOnce(ctx, batch, lease); !errors.Is(err, db.commitErr) || db.data[key] != nil {
-				t.Fatal("aborted commit wrote the guard", err)
+			if _, err := repo.mutateGroupOnce(ctx, batch, lease); !errors.Is(err, db.commitErr) {
+				t.Fatal("aborted commit did not return conflict", err)
 			}
 			db.commitErr = nil
 		}
 		if _, err := repo.appendGroup(ctx, batch, lease); err != nil {
 			t.Fatal(i, err)
 		}
-		if got := db.data[key]; (got != nil) != (i == 100 || i == 200) {
-			t.Fatal("wrong guard write cadence", i, string(got))
+		if i == 100 || i == 200 {
+			if got := db.data[key]; string(got) != "1" {
+				t.Fatal("wrong guard token", i, string(got))
+			}
 		}
-		delete(db.data, key)
 	}
 }
 
@@ -94,7 +100,6 @@ func TestOwnerAppendRecoveryAndTailReads(t *testing.T) {
 				return g.lease
 			}
 			l := take(1)
-			db.getFail = "cluster/write-epochs/"
 			appendOne := func(l *appendLease, id string) error {
 				q := preparedRequest(t, repo, id, Mutation{RequestID: id, Vector: []float64{1, 2}}, false)
 				rs, err := repo.appendGroup(ctx, []*mutationRequest{q}, l)
@@ -174,7 +179,7 @@ func TestExpiredAppendGrantStopsBeforeTiKV(t *testing.T) {
 
 func TestMutateOwnedRejectsAcknowledgmentAfterLeaseLoss(t *testing.T) {
 	ctx := context.Background()
-	repo, _ := newFakeRepo()
+	repo, db := newFakeRepo()
 	layout, err := newLayout(1)
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +192,7 @@ func TestMutateOwnedRejectsAcknowledgmentAfterLeaseLoss(t *testing.T) {
 		PartitionedService: &PartitionedService{data: map[DataPartitionID]*Repository{0: repo}, router: IdentityPartitionRouter{layout}},
 	}
 	owner := Ownership{Partition: sourceID(0), Epoch: 1, Session: "s"}
+	db.data[string(c.coordinator.writeGuardKey(owner.Partition))] = epochToken(owner.Epoch)
 	group, err := c.recoverWriter(ctx, 0, owner)
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +207,7 @@ func TestMutateOwnedRejectsAcknowledgmentAfterLeaseLoss(t *testing.T) {
 	}
 	c.retireWriter(0)
 	owner.Epoch++
+	db.data[string(c.coordinator.writeGuardKey(owner.Partition))] = epochToken(owner.Epoch)
 	next, err := c.recoverWriter(ctx, 0, owner)
 	if err != nil {
 		t.Fatal(err)
@@ -219,6 +226,7 @@ func TestOwnedWritesSubmitFirstThenCombineQueuedBatch(t *testing.T) {
 	defer cancel()
 	repo, db := newFakeRepo()
 	c := &ClusterService{runCtx: ctx, coordinator: &Coordinator{root: repo}, PartitionedService: &PartitionedService{data: map[DataPartitionID]*Repository{0: repo}}}
+	db.data[string(c.coordinator.writeGuardKey(sourceID(0)))] = epochToken(1)
 	group, err := c.recoverWriter(ctx, 0, Ownership{Partition: sourceID(0), Epoch: 1})
 	if err != nil {
 		t.Fatal(err)

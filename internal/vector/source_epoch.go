@@ -149,6 +149,16 @@ func (j graphJournal) admitSourceTransaction(ctx context.Context, c *ClusterServ
 		} else if !tikverr.IsErrNotFound(err) {
 			return h, err
 		}
+		if h.RawActive != nil {
+			// A transactional source_epoch entry splits the RawKV run just like
+			// a transactional reset so rawStreamAt maps this sequence to TxnKV.
+			h.sealRawRun()
+			h.Committed, h.Visible = e.Position, e.Position
+			h.LogBytes, h.Sources, h.SourceEpochs = e.LogBytes, e.Sources, e.SourceEpochs
+			if err = putJSON(tx, j.key("head"), h); err != nil {
+				return h, err
+			}
+		}
 		if err = putJSON(tx, keyBytes, e); err != nil {
 			return h, err
 		}

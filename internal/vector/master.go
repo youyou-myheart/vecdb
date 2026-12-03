@@ -171,6 +171,7 @@ func (m *Master) Tick(ctx context.Context, nodes []ClusterNode) error {
 	if err := m.schedule(ctx, leader, nodes); err != nil {
 		return err
 	}
+	_, _ = m.coordinator.CleanupRegistry(ctx, leader, m.layout, 64)
 	var after uint64
 	if !m.InLeaderLease(&after) || after != epoch {
 		return ErrFenced

@@ -30,6 +30,9 @@ type IndexSnapshot struct {
 func (i *HNSWIndex) ExportState() (IndexSnapshot, error) {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
+	if i.poison != nil {
+		return IndexSnapshot{}, i.poison
+	}
 	data, err := i.graph.Export()
 	if err != nil {
 		return IndexSnapshot{}, err
@@ -128,7 +131,7 @@ func validateGraphBytes(s IndexSnapshot, records map[string]Record) error {
 	expectedStride := expectedOffset + uint64(s.Dimension)*4 + 8
 	maxLevel := int32(binary.LittleEndian.Uint32(b[48:52]))
 	entry := uint64(binary.LittleEndian.Uint32(b[52:56]))
-	if u64(0) != 0 || count != uint64(len(s.Nodes)) || capacity < count || capacity > max(256, count*2) || stride != expectedStride || dataOffset != expectedOffset || labelOffset != expectedStride-8 || u64(56) != m || u64(64) != 2*m || u64(72) != m || u64(88) != uint64(s.Config.EFConstruction) {
+	if u64(0) != 0 || count != uint64(len(s.Nodes)) || capacity == 0 || capacity < count || capacity > max(256, count*2) || stride != expectedStride || dataOffset != expectedOffset || labelOffset != expectedStride-8 || u64(56) != m || u64(64) != 2*m || u64(72) != m || u64(88) != uint64(s.Config.EFConstruction) {
 		return errors.New("graph header mismatch")
 	}
 	mult := math.Float64frombits(u64(80))

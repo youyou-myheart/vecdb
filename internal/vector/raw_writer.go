@@ -23,9 +23,25 @@ func newRawShardWriter(store rawShardStore, owner Ownership, history *rawShardHi
 	return w
 }
 
-// Each slot is an immutable KV pair. BatchPut may persist only some of
-// its keys, so an error can confirm at most the contiguous readable prefix.
-func (w *rawShardWriter) write(ctx context.Context, batches ...mutationLogBatch) (int, error) {
+// verifyFence confirms in RawKV that no successor has fenced or replaced this
+// epoch. Linearizable completion after BatchPut guarantees any takeover that
+// subsequently seals this epoch via readEpoch will observe these WAL keys.
+func (w *rawShardWriter) verifyFence(ctx context.Context) error {
+	h, _, err := w.store.head(ctx)
+	if err != nil {
+		return err
+	}
+	if h.Fence != w.owner.Epoch || h.Active != w.owner.Epoch || h.Session != w.owner.Session {
+		return ErrFenced
+	}
+	return nil
+}
+
+// writeUnfenced persists each immutable WAL slot via BatchPut without verifying
+// headKey yet. Callers must call verifyFence after writeUnfenced completes and
+// before accepting or acknowledging any confirmed slots (drainRaw coalesces one
+// verifyFence across all concurrently completed batches).
+func (w *rawShardWriter) writeUnfenced(ctx context.Context, batches ...mutationLogBatch) (int, error) {
 	keys := make([][]byte, len(batches))
 	values := make([][]byte, len(batches))
 	for i, batch := range batches {
@@ -50,6 +66,18 @@ func (w *rawShardWriter) write(ctx context.Context, batches ...mutationLogBatch)
 		}
 	}
 	return len(batches), nil
+}
+
+// Each slot is an immutable KV pair. BatchPut may persist only some of
+// its keys, so an error can confirm at most the contiguous readable prefix.
+func (w *rawShardWriter) write(ctx context.Context, batches ...mutationLogBatch) (int, error) {
+	confirmed, err := w.writeUnfenced(ctx, batches...)
+	if confirmed > 0 {
+		if fenceErr := w.verifyFence(ctx); fenceErr != nil {
+			return 0, fenceErr
+		}
+	}
+	return confirmed, err
 }
 
 func (w *rawShardWriter) accept(batches ...mutationLogBatch) error {

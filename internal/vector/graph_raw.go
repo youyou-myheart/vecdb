@@ -28,8 +28,13 @@ func (j graphJournal) rawStream(run string) shardlog.Stream {
 	return shardlog.Stream(j.key("raw-entries/" + run + "/"))
 }
 
-// Stop readers from accepting the old run's tail before recovery samples it.
-// A later write to the old run can never change the sealed sequence range.
+func (j graphJournal) rawFenceKey(run string) []byte {
+	return j.key("raw-fence/" + run)
+}
+
+// Stop readers from accepting the old run's tail before recovery samples it,
+// and write a RawKV fence marker so any concurrent proposeRawSlot detects
+// closure without opening a transactional snapshot.
 func (j graphJournal) closeRawRun(ctx context.Context, token []byte) error {
 	tx, err := j.c.root.begin()
 	if err != nil {
@@ -38,23 +43,35 @@ func (j graphJournal) closeRawRun(ctx context.Context, token []byte) error {
 	defer tx.Rollback()
 	var h GraphHead
 	err = readJSON(ctx, tx, j.key("head"), &h)
-	if tikverr.IsErrNotFound(err) || err == nil && (h.RawActive == nil || h.RawActive.Closing) {
+	if tikverr.IsErrNotFound(err) || err == nil && h.RawActive == nil {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if err = j.c.fenceIndexGuard(ctx, tx, j.id, token); err != nil {
-		return err
+	runID := h.RawActive.ID
+	if !h.RawActive.Closing {
+		if err = j.c.fenceIndexGuard(ctx, tx, j.id, token); err != nil {
+			return err
+		}
+		if err = j.c.ReplicaFence(j.id, j.owner)(ctx, tx); err != nil {
+			return err
+		}
+		h.RawActive.Closing = true
+		if err = putJSON(tx, j.key("head"), h); err != nil {
+			return err
+		}
+		if err = tx.Commit(ctx); err != nil {
+			return err
+		}
 	}
-	if err = j.c.ReplicaFence(j.id, j.owner)(ctx, tx); err != nil {
-		return err
+	if j.c.rawGraph != nil {
+		// Publish the RawKV closure marker before claimLeased samples rawTail.
+		if err = j.c.rawGraph.BatchPut(ctx, [][]byte{j.rawFenceKey(runID)}, [][]byte{[]byte("closed")}); err != nil {
+			return err
+		}
 	}
-	h.RawActive.Closing = true
-	if err = putJSON(tx, j.key("head"), h); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
+	return nil
 }
 
 func (h *GraphHead) sealRawRun() {
@@ -219,7 +236,20 @@ func (j graphJournal) proposeRawSlot(ctx context.Context, w *indexWriter, token 
 	}
 	key := j.rawStream(run.ID).Key(seq)
 	err := w.leaderLease.WithLeader(ctx, generation, func(ctx context.Context) error {
-		return j.c.rawGraph.BatchPut(ctx, [][]byte{key}, [][]byte{raw})
+		if err := j.c.rawGraph.BatchPut(ctx, [][]byte{key}, [][]byte{raw}); err != nil {
+			return err
+		}
+		// Linearizable RawKV fence check after BatchPut: if empty, BatchPut
+		// completed strictly before closeRawRun wrote the fence marker and
+		// before claimLeased sampled rawTail.
+		closed, err := j.c.rawGraph.Get(ctx, j.rawFenceKey(run.ID))
+		if err != nil {
+			return err
+		}
+		if len(closed) > 0 {
+			return ErrFenced
+		}
+		return nil
 	})
 	if err != nil {
 		// Never reuse this run after an unconfirmed write. A recovery can

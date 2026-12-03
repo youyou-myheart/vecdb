@@ -256,7 +256,7 @@ func convert(value any, target proto.Message) error {
 	raw, e := json.Marshal(value)
 
 	if e == nil {
-		e = protojson.Unmarshal(raw, target)
+		e = protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(raw, target)
 	}
 	if e != nil {
 		return status.Error(codes.Internal, "response conversion failed")

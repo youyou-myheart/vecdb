@@ -245,17 +245,29 @@ func (j graphJournal) commitWithAuthority(ctx context.Context, base GraphHead, o
 	} else {
 		h = cloneGraphHead(base)
 	}
+	var resetExpiry int64
 	if writer != nil {
 		if e = writer.authority(token); e != nil {
 			return entry, e
+		}
+		if !rawSlot {
+			// Verify StartTS precedes lease expiry in PD time so a delayed
+			// 1PC Insert cannot start after a successor's recovery tombstone.
+			resetExpiry, e = writer.commitExpiry(token)
+			if e != nil {
+				return entry, e
+			}
+			if txnMillis(tx) >= resetExpiry {
+				return entry, ErrFenced
+			}
 		}
 		if leasedReset {
 			// The grant can roll over in storage during the object upload.
 			// Its replacement may not yet be installed by the local writer.
 			e = j.c.fenceIndexGuard(ctx, tx, j.id, token)
 		} else if !nativeSlot && !rawSlot {
-			// A takeover cannot change the guard until the durable lease
-			// expires. Touch it to serialize an already-started commit with takeover.
+			// StartTS < resetExpiry and non-retried fastAppend guarantee this
+			// touch conflicts with any takeover guard update without a control read.
 			e = tx.Set(j.c.indexGuardKey(j.id), token)
 		}
 		if e != nil {
@@ -340,7 +352,6 @@ func (j graphJournal) commitWithAuthority(ctx context.Context, base GraphHead, o
 	}
 	// A reset adopts an uploaded object and changes metadata. Its grant still
 	// bounds that transaction, including on the compatibility storage path.
-	var resetExpiry int64
 	if leasedReset {
 		resetExpiry, err = writer.commitExpiry(token)
 		if err != nil {
@@ -429,7 +440,10 @@ func (j graphJournal) commitWithAuthority(ctx context.Context, base GraphHead, o
 }
 
 // Coverage describes the captured graph, not the possibly newer durable tail.
-func (j graphJournal) saveCheckpoint(ctx context.Context, pos GraphPosition, m Manifest, dataManifestKey []byte, coverage *GraphHead) error {
+func (j graphJournal) saveCheckpoint(ctx context.Context, repo *Repository, pos GraphPosition, m Manifest, dataManifestKey []byte, coverage *GraphHead) error {
+	if m.Offset != pos.DataOffset {
+		return errors.New("checkpoint offset mismatch")
+	}
 	tx, e := j.c.root.begin()
 	if e != nil {
 		return e
@@ -469,8 +483,16 @@ func (j graphJournal) saveCheckpoint(ctx context.Context, pos GraphPosition, m M
 		h.CheckpointSources = maps.Clone(coverage.Sources)
 		h.CheckpointSourceEpochs = maps.Clone(coverage.SourceEpochs)
 	}
+	prevCheckpoint := h.Checkpoint
 	if e = j.adoptObject(ctx, tx, m); e != nil {
 		return e
+	}
+	if prevCheckpoint != nil && prevCheckpoint.Key != "" && prevCheckpoint.Key != m.Key && repo != nil {
+		// Retire superseded checkpoint after a 60s download grace period so
+		// concurrent followers/subscribers finish reading before S3 removal.
+		if e = j.retireObjectAt(ctx, tx, repo, *prevCheckpoint, txnMillis(tx)+60000); e != nil {
+			return e
+		}
 	}
 	h.Checkpoint = &m
 	h.CheckpointPosition = pos

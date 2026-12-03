@@ -1,6 +1,7 @@
 package vector
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"sync/atomic"
@@ -38,9 +39,21 @@ func (l *appendLease) grantForTransaction(tx transactionAPI, epoch uint64) (leas
 	return grant, nil
 }
 
+func (l *appendLease) needsGuardWrite(tx transactionAPI) bool {
+	if l == nil || len(l.guard) == 0 {
+		return false
+	}
+	if _, ok := tx.(interface {
+		commitBeforeLeaseExpiry(context.Context, int64) error
+	}); l.boundCommitTS && ok {
+		return l.batchesSinceGuard+1 >= guardWriteEvery
+	}
+	return true
+}
+
 // Every append is fenced, including TiKV retries. Only a confirmed commit can
 // advance the guard cadence. A nil lease is the legacy unowned write path.
-func (l *appendLease) commit(ctx context.Context, tx transactionAPI, epoch uint64) error {
+func (l *appendLease) commit(ctx context.Context, tx transactionAPI, prefetched map[string][]byte, epoch uint64) error {
 	commit := tx.Commit
 	writeGuard := false
 	if l != nil {
@@ -59,7 +72,30 @@ func (l *appendLease) commit(ctx context.Context, tx transactionAPI, epoch uint6
 			}
 			writeGuard = l.batchesSinceGuard+1 >= guardWriteEvery
 		}
-		if writeGuard {
+		if writeGuard && len(l.guard) > 0 {
+			// Verify the guard token before touching it so a retried commit
+			// after takeover cannot blindly overwrite a successor's guard.
+			// Reuse the batchGet prefetch when available to avoid an extra RTT.
+			var current []byte
+			if prefetched != nil {
+				var ok bool
+				current, ok = prefetched[string(l.guard)]
+				if !ok || !bytes.Equal(current, l.token) {
+					l.StepDown()
+					l.uncertain.Store(true)
+					return ErrFenced
+				}
+			} else {
+				current, err = tx.Get(ctx, l.guard)
+				if tikverr.IsErrNotFound(err) || (err == nil && !bytes.Equal(current, l.token)) {
+					l.StepDown()
+					l.uncertain.Store(true)
+					return ErrFenced
+				}
+				if err != nil {
+					return err
+				}
+			}
 			if err = tx.Set(l.guard, l.token); err != nil {
 				return err
 			}

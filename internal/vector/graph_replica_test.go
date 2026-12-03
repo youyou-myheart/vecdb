@@ -1,7 +1,6 @@
 package vector
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -258,8 +257,10 @@ func TestGraphDeltaRejectionDoesNotMutateRecords(t *testing.T) {
 	if e = a.ApplyDelta(d, false); e == nil {
 		t.Fatal("truncation accepted")
 	}
-	after, _ := a.ExportState()
-	if !bytes.Equal(before.Graph, after.Graph) || !reflect.DeepEqual(before.Records, after.Records) {
+	if _, e = a.ExportState(); !errors.Is(e, ErrGraphCorrupt) {
+		t.Fatal("poisoned replica exported snapshot", e)
+	}
+	if !reflect.DeepEqual(before.Records, a.Snapshot()) {
 		t.Fatal("corruption mutated visible records")
 	}
 	if _, e = a.Search(Search{Vector: []float64{1, 2}, K: 1}); !errors.Is(e, ErrGraphCorrupt) {

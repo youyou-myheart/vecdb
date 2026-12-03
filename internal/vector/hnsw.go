@@ -273,6 +273,11 @@ func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func(
 	}
 	defer i.rebuildMu.Unlock()
 	i.mu.Lock()
+	if i.poison != nil {
+		err := i.poison
+		i.mu.Unlock()
+		return err
+	}
 	if epoch != nil && i.lastReplacementEpoch > *epoch {
 		i.mu.Unlock()
 		return ErrConflict
@@ -361,6 +366,7 @@ func (i *HNSWIndex) replaceGraphLocked(fresh *HNSWIndex) {
 	i.records = fresh.records
 	i.next = fresh.next
 	i.live = fresh.live
+	i.poison = fresh.poison
 	i.epoch++
 	i.lastReplacementEpoch = i.epoch
 	oldGraph.Close()

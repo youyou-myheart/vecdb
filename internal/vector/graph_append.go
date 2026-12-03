@@ -45,30 +45,37 @@ func (g *graphReplica) appendDelta(ctx context.Context, s *Service, h GraphHead,
 	}
 	commit := g.track("graph_commit")
 	var entry GraphEntry
-	e = retryIndexCommit(ctx, func() error {
+	if g.fastAppend {
+		// Fast-path 1PC/RawKV appends target immutable slots fenced by
+		// recovery tombstones or run closure. Never retry WriteConflict with
+		// a newer StartTS; invalidate and recover from durable state instead.
 		measure := g.track("graph_commit_attempt")
-		var err error
-		if g.fastAppend {
-			_, token, e := g.writer.snapshot()
-			if e != nil {
-				return e
-			}
+		_, token, err := g.writer.snapshot()
+		if err == nil {
 			entry, err = g.journal.commitWithAuthority(ctx, h, offset, "delta", m, inputs, cluster, raw, token, g.writer)
-		} else if g.journal.c.referenceLogs {
-			entry, err = g.journal.commitPayload(ctx, h, offset, "delta", m, inputs, cluster, raw)
-		} else {
-			entry, err = g.journal.commitInputs(ctx, h, offset, "delta", m, inputs, cluster)
 		}
 		measure(&err)
-		return err
-	}, func() {
-		if cluster == nil {
-			return
-		}
-		p := &cluster.observations.pipeline
-		p.init()
-		p.commitRetries.WithLabelValues(string(g.journal.id)).Inc()
-	})
+		e = err
+	} else {
+		e = retryIndexCommit(ctx, func() error {
+			measure := g.track("graph_commit_attempt")
+			var err error
+			if g.journal.c.referenceLogs {
+				entry, err = g.journal.commitPayload(ctx, h, offset, "delta", m, inputs, cluster, raw)
+			} else {
+				entry, err = g.journal.commitInputs(ctx, h, offset, "delta", m, inputs, cluster)
+			}
+			measure(&err)
+			return err
+		}, func() {
+			if cluster == nil {
+				return
+			}
+			p := &cluster.observations.pipeline
+			p.init()
+			p.commitRetries.WithLabelValues(string(g.journal.id)).Inc()
+		})
+	}
 	commit(&e)
 	g.observeSourceEpochRejection("commit", e)
 	if g.fastAppend {

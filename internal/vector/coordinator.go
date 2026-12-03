@@ -133,14 +133,14 @@ func (c *Coordinator) nodesIn(ctx context.Context, tx transactionAPI) ([]Cluster
 	}
 	defer it.Close()
 	nodes := []ClusterNode{}
-	count := 0
+	scanned := 0
 	for it.Valid() {
 		if e = ctx.Err(); e != nil {
 			return nil, e
 		}
-		count++
-		if count > 1024 {
-			return nil, errors.New("node registry limit")
+		scanned++
+		if scanned > 16384 {
+			return nil, errors.New("node registry scan limit")
 		}
 		var n ClusterNode
 		if e = json.Unmarshal(it.Value(), &n); e != nil {
@@ -150,6 +150,9 @@ func (c *Coordinator) nodesIn(ctx context.Context, tx transactionAPI) ([]Cluster
 			return nil, e
 		}
 		if n.Expires > now {
+			if len(nodes) >= 1024 {
+				return nil, errors.New("node registry limit")
+			}
 			nodes = append(nodes, n)
 		}
 		if e = it.Next(); e != nil {
@@ -158,6 +161,151 @@ func (c *Coordinator) nodesIn(ctx context.Context, tx transactionAPI) ([]Cluster
 	}
 	sort.Slice(nodes, func(a, b int) bool { return nodes[a].ID < nodes[b].ID })
 	return nodes, nil
+}
+
+// CleanupRegistry deletes expired session-scoped replica owners, orphaned
+// replica assignments, and expired node records so cluster/ metadata stays
+// bounded across restarts and rebalances. Non-replica leases (_master, data-*,
+// single-replica index-*) are never deleted because they carry monotonic epochs.
+func (c *Coordinator) CleanupRegistry(ctx context.Context, leader Ownership, layout PartitionLayout, limit int) (int, error) {
+	if limit <= 0 {
+		return 0, nil
+	}
+	tx, e := c.root.begin()
+	if e != nil {
+		return 0, e
+	}
+	defer tx.Rollback()
+	if e = c.Fence(leader)(ctx, tx); e != nil {
+		return 0, e
+	}
+	now := txnMillis(tx)
+	cutoff := now - c.ttl
+	referenced := map[IndexPartitionID]bool{}
+	for _, b := range layout.Bindings {
+		p, err := c.planIn(ctx, tx, b.Index)
+		if err != nil {
+			if tikverr.IsErrNotFound(err) {
+				continue
+			}
+			return 0, err
+		}
+		for _, a := range p.Desired {
+			referenced[a.Partition] = true
+		}
+		for _, a := range p.Serving {
+			referenced[a.Partition] = true
+		}
+		if p.Publisher != "" {
+			referenced[p.Publisher] = true
+		}
+		if p.TaskID != "" {
+			var task MigrationTask
+			if err = readJSON(ctx, tx, c.taskKey(p.TaskID), &task); err == nil {
+				if task.Stage != MigrationCompleted && task.Stage != MigrationSuperseded {
+					for _, a := range task.Source {
+						referenced[a.Partition] = true
+					}
+					for _, a := range task.Target {
+						referenced[a.Partition] = true
+					}
+				}
+			} else if !tikverr.IsErrNotFound(err) {
+				return 0, err
+			}
+		}
+	}
+	deleted := 0
+	// 1. Delete expired unreferenced session-scoped replica owners (containing "~").
+	ownerPrefix := c.root.Prefix + "cluster/owners/"
+	it, e := tx.Iter([]byte(ownerPrefix), []byte(ownerPrefix+"\xff"))
+	if e != nil {
+		return 0, e
+	}
+	for it.Valid() && deleted < limit {
+		if e = ctx.Err(); e != nil {
+			it.Close()
+			return 0, e
+		}
+		var o Ownership
+		if err := json.Unmarshal(it.Value(), &o); err == nil {
+			if strings.Contains(string(o.Partition), "~") && o.Expires <= cutoff && !referenced[o.Partition] {
+				if e = tx.Delete(append([]byte{}, it.Key()...)); e != nil {
+					it.Close()
+					return 0, e
+				}
+				deleted++
+			}
+		}
+		if e = it.Next(); e != nil {
+			it.Close()
+			return 0, e
+		}
+	}
+	it.Close()
+
+	// 2. Delete orphaned session-scoped replica assignments (containing "~").
+	assignPrefix := c.root.Prefix + "cluster/assignments/"
+	it, e = tx.Iter([]byte(assignPrefix), []byte(assignPrefix+"\xff"))
+	if e != nil {
+		return 0, e
+	}
+	for it.Valid() && deleted < limit {
+		if e = ctx.Err(); e != nil {
+			it.Close()
+			return 0, e
+		}
+		part := IndexPartitionID(strings.TrimPrefix(string(it.Key()), assignPrefix))
+		if strings.Contains(string(part), "~") && !referenced[part] {
+			o, err := c.readOwner(ctx, tx, part)
+			if tikverr.IsErrNotFound(err) || (err == nil && o.Expires <= cutoff) {
+				if e = tx.Delete(append([]byte{}, it.Key()...)); e != nil {
+					it.Close()
+					return 0, e
+				}
+				deleted++
+			} else if err != nil {
+				it.Close()
+				return 0, err
+			}
+		}
+		if e = it.Next(); e != nil {
+			it.Close()
+			return 0, e
+		}
+	}
+	it.Close()
+
+	// 3. Delete expired node records past the grace period.
+	nodePrefix := c.root.Prefix + "cluster/nodes/"
+	it, e = tx.Iter([]byte(nodePrefix), []byte(c.root.Prefix+"cluster/nodes0"))
+	if e != nil {
+		return 0, e
+	}
+	for it.Valid() && deleted < limit {
+		if e = ctx.Err(); e != nil {
+			it.Close()
+			return 0, e
+		}
+		var n ClusterNode
+		if err := json.Unmarshal(it.Value(), &n); err == nil && n.Expires <= cutoff {
+			if e = tx.Delete(append([]byte{}, it.Key()...)); e != nil {
+				it.Close()
+				return 0, e
+			}
+			deleted++
+		}
+		if e = it.Next(); e != nil {
+			it.Close()
+			return 0, e
+		}
+	}
+	it.Close()
+
+	if deleted == 0 {
+		return 0, nil
+	}
+	return deleted, tx.Commit(ctx)
 }
 func preferredOwner(id IndexPartitionID, nodes []ClusterNode) string {
 	winner := ""

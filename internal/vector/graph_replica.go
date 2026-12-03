@@ -338,9 +338,24 @@ func (g *graphReplica) checkpoint(ctx context.Context, s *Service) (Manifest, er
 	defer g.checkpointMu.Unlock()
 	// Capture at S; uploads must not block ingestion of later entries.
 	s.syncMu.Lock()
-	head, e := g.readHead(ctx)
-	if e == nil {
-		e = g.catchUp(ctx, s, head.Visible)
+	var head GraphHead
+	var e error
+	for attempt := 0; attempt < 3; attempt++ {
+		head, e = g.readHead(ctx)
+		if e != nil {
+			break
+		}
+		if e = g.catchUp(ctx, s, head.Visible); e != nil {
+			break
+		}
+		if g.position == head.Visible {
+			break
+		}
+		// catchUp may have restored a newer checkpoint beyond head.Visible;
+		// re-read head so snapshot position and coverage metadata match.
+	}
+	if e == nil && g.position != head.Visible {
+		e = ErrConflict
 	}
 	if e == nil && g.journal.c.referenceLogs && head.Checkpoint != nil && head.CheckpointPosition == g.position {
 		// An automatic due check may have raced a completed manual checkpoint.
@@ -383,11 +398,11 @@ func (g *graphReplica) checkpoint(ctx context.Context, s *Service) (Manifest, er
 		// ownership fence. Retry only definite transaction aborts, reusing S and
 		// the validated object; never repeat the upload or guess an unknown commit.
 		e = retryIndexCommit(ctx, func() error {
-			return g.journal.saveCheckpoint(ctx, head.Committed, m, dataManifestKey, &head)
+			return g.journal.saveCheckpoint(ctx, g.repo, head.Committed, m, dataManifestKey, &head)
 		}, func() {})
 		return m, e
 	}
-	return m, g.journal.saveCheckpoint(ctx, head.Committed, m, dataManifestKey, nil)
+	return m, g.journal.saveCheckpoint(ctx, g.repo, head.Committed, m, dataManifestKey, nil)
 }
 
 func (s *Service) searchGraphLocal(ctx context.Context, q Search) ([]Hit, GraphPosition, error) {

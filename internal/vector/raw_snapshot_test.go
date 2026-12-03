@@ -141,7 +141,13 @@ func TestRawFallbackDropsLateOldTailAtFinalFence(t *testing.T) {
 						t.Fatal(err)
 					}
 				} else {
-					rawTestAccept(t, ctx, old, rawTestRequest(t, repo, "late", "late-request"))
+					_, late, err := old.prepare([]*mutationRequest{rawTestRequest(t, repo, "late", "late-request")})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if _, err := old.write(ctx, late); !errors.Is(err, ErrFenced) {
+						t.Fatalf("stale raw writer was not fenced: %v", err)
+					}
 				}
 				rawTestAccept(t, ctx, next, rawTestRequest(t, repo, "replacement", "2"))
 				var err error

@@ -249,6 +249,9 @@ func (r *Repository) mutateGroupOnce(ctx context.Context, batch []*mutationReque
 		if _, err = lease.grantForTransaction(tx, epoch); err != nil {
 			return results, err
 		}
+		if lease.needsGuardWrite(tx) {
+			keys = append(keys, lease.guard)
+		}
 	} else {
 		keys = append(keys, []byte(r.Prefix+"log-floor"))
 	}
@@ -274,7 +277,7 @@ func (r *Repository) mutateGroupOnce(ctx context.Context, batch []*mutationReque
 		changed = changed || wrote
 	}
 	if changed {
-		if err = lease.commit(ctx, tx, epoch); err != nil {
+		if err = lease.commit(ctx, tx, values, epoch); err != nil {
 			return results, err
 		}
 		if lease != nil {
