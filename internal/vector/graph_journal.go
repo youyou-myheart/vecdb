@@ -53,6 +53,7 @@ type GraphEntry struct {
 	Position GraphPosition     `json:"position"`
 	Kind     string            `json:"kind"`
 	Object   Manifest          `json:"object"`
+	Segment  *SegmentEntryMeta `json:"segment,omitempty"`
 }
 type graphAck struct {
 	Owner    Ownership     `json:"owner"`

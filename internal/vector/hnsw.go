@@ -408,6 +408,11 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 	}
 	limit := min(i.config.MaxCandidates, len(i.nodes))
 	budget := min(limit, max(q.K*4, searchEF))
+	if i.config.Quantization == QuantF32 {
+		// HNSWlib already evaluates exact float32 distances natively; only top-K
+		// results need to be returned (while full searchEF still drives traversal).
+		budget = min(limit, q.K)
+	}
 	if allowBits != nil {
 		budget = min(budget, matching)
 		if budget < 1 {
@@ -416,14 +421,14 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 	}
 	need := min(q.K, matching)
 	for {
-		candidates, computations, err := i.graph.SearchFiltered(query, budget, searchEF, allowBits)
+		candidates, dists, computations, err := i.graph.SearchFilteredWithDists(query, budget, searchEF, allowBits)
 		if err != nil {
 			return nil, stats, err
 		}
 		stats.DistanceComputations += computations
 		stats.Candidates += len(candidates)
 		best := make(topK, 0, q.K)
-		for _, node := range candidates {
+		for idx, node := range candidates {
 			meta := i.nodes[node]
 			r := i.records[meta.ID]
 			if r.Deleted || r.Revision != meta.Revision {
@@ -434,8 +439,14 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 					continue
 				}
 			}
-			stats.DistanceComputations++
-			best.offer(candidate{r.ID, r.Revision, i.scoreLocked(q.Vector, query, r, node)}, q.K)
+			var dist float64
+			if i.config.Quantization == QuantF32 {
+				dist = float64(dists[idx])
+			} else {
+				stats.DistanceComputations++
+				dist = i.scoreLocked(q.Vector, query, r, node)
+			}
+			best.offer(candidate{r.ID, r.Revision, dist}, q.K)
 		}
 		if len(best) >= need {
 			return materialize(best, i.records), stats, nil

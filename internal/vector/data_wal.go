@@ -75,6 +75,11 @@ func unprojectedDataBatches(ctx context.Context, tx tikvTransaction, prefix stri
 	if err != nil {
 		return nil, 0, err
 	}
+	if cp, cpErr := LoadDataCheckpoint(ctx, tx, prefix); cpErr != nil {
+		return nil, 0, cpErr
+	} else if cp != nil && cp.CheckpointLSN > floor {
+		floor = cp.CheckpointLSN
+	}
 	it, err := tx.IterReverse([]byte(prefix + "wal0"))
 	if err != nil {
 		return nil, 0, err
@@ -251,6 +256,11 @@ func (r *Repository) loadDataMemory(ctx context.Context, state *appendLease) err
 	if err != nil {
 		return err
 	}
+	if tailBatch, err := lastDataBatch(ctx, tx, r.Prefix); err != nil {
+		return err
+	} else if tailBatch.lastLSN() > head {
+		head = tailBatch.lastLSN()
+	}
 	floor, err := r.readCounter(ctx, tx, "log-floor")
 	if err != nil {
 		return err
@@ -268,7 +278,20 @@ func (r *Repository) loadDataMemory(ctx context.Context, state *appendLease) err
 	m := &dataWALMemory{
 		base:   base,
 		latest: make(map[string]Record),
-		state:  mutationBatchState{end: head, records: map[string]uint64{}, receipts: map[string]receipt{}},
+		state:  mutationBatchState{end: head, records: map[string]uint64{}, lastCluster: map[string]IndexPartitionID{}, receipts: map[string]receipt{}},
+	}
+	// Seed revisions and last-cluster routing from compact DataCheckpoint if present
+	// so truncated historical WAL batches never need to be replayed on restart.
+	if cp, cpErr := LoadDataCheckpoint(ctx, tx, r.Prefix); cpErr != nil {
+		return cpErr
+	} else if cp != nil {
+		for id, meta := range cp.Records {
+			m.state.records[id] = meta.Revision
+			if meta.LastCluster != "" && !meta.Deleted {
+				m.state.lastCluster[id] = meta.LastCluster
+			}
+			m.latest[id] = Record{ID: id, Revision: meta.Revision, Deleted: meta.Deleted}
+		}
 	}
 	reader := *r
 	reader.scanLimit = int(^uint(0) >> 1)
@@ -277,8 +300,10 @@ func (r *Repository) loadDataMemory(ctx context.Context, state *appendLease) err
 		return err
 	}
 	for _, record := range records {
-		m.state.records[record.ID] = record.Revision
-		m.latest[record.ID] = record
+		if record.Revision >= m.state.records[record.ID] {
+			m.state.records[record.ID] = record.Revision
+			m.latest[record.ID] = record
+		}
 	}
 	router := IdentityPartitionRouter{layout: PartitionLayout{DataPartitions: r.packed.count}}
 	legacy := Repository{Prefix: r.collectionPrefix}

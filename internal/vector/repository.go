@@ -33,8 +33,9 @@ type Mutation struct {
 	ExpectedRevision *uint64           `json:"expected_revision,omitempty"`
 }
 type receipt struct {
-	Digest string `json:"digest"`
-	Record Record `json:"record"`
+	Digest    string `json:"digest"`
+	Record    Record `json:"record"`
+	CreatedMS int64  `json:"created_ms,omitempty"`
 }
 type Repository struct {
 	DataSnapshots    bool

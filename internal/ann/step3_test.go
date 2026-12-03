@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"math"
 	"math/rand"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -163,5 +165,81 @@ func TestPatchOverflowRejection(t *testing.T) {
 	}
 	if _, err := CompactPatch(buf, 4); err == nil {
 		t.Fatal("CompactPatch accepted oversized upper")
+	}
+}
+
+func TestOpenMmapReadOnlyAndFiltered(t *testing.T) {
+	dir := t.TempDir()
+	for _, metric := range []string{MetricL2, MetricIP} {
+		t.Run(metric, func(t *testing.T) {
+			g, err := NewWithMetric(8, 16, 100, metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer g.Close()
+			rng := rand.New(rand.NewSource(17))
+			const n = 300
+			vecs := make([][]float32, n)
+			allow := make([]uint64, (n>>6)+2)
+			for i := 1; i <= n; i++ {
+				v := make([]float32, 8)
+				for d := range v {
+					v[d] = rng.Float32()
+				}
+				vecs[i-1] = v
+				if err := g.Add(uint64(i), v); err != nil {
+					t.Fatal(err)
+				}
+				if i%5 == 0 {
+					allow[uint64(i)>>6] |= 1 << (uint64(i) & 63)
+				}
+			}
+			raw, err := g.Export()
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Embed graph at a 128-byte aligned offset with trailing footer bytes, just like .vseg.
+			const headerPad = 128
+			const footerPad = 40
+			blob := make([]byte, headerPad+len(raw)+footerPad)
+			copy(blob[headerPad:], raw)
+			path := filepath.Join(dir, metric+".vseg")
+			if err := os.WriteFile(path, blob, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mm, err := OpenMmap(path, headerPad, uint64(len(raw)), 8, metric)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mm.Close()
+
+			// Mutations must be rejected on read-only mmap graph.
+			if err := mm.Add(999, vecs[0]); err == nil {
+				t.Fatal("Add succeeded on read-only mmap graph")
+			}
+			if err := mm.BeginPatch(); err == nil {
+				t.Fatal("BeginPatch succeeded on read-only mmap graph")
+			}
+
+			// Vector lookup and filtered search must match the original graph.
+			gotVec, err := mm.Vector(10)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for d := range gotVec {
+				if gotVec[d] != vecs[9][d] {
+					t.Fatalf("mmap Vector mismatch at %d: %v vs %v", d, gotVec[d], vecs[9][d])
+				}
+			}
+			ids, _, err := mm.SearchFiltered(vecs[4], 10, 40, allow)
+			if err != nil || len(ids) != 10 {
+				t.Fatalf("mmap SearchFiltered failed: len=%d err=%v", len(ids), err)
+			}
+			for _, id := range ids {
+				if id%5 != 0 {
+					t.Fatalf("mmap SearchFiltered returned disallowed label %d", id)
+				}
+			}
+		})
 	}
 }

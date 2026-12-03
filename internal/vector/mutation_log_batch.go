@@ -1,6 +1,9 @@
 package vector
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 type mutationLogEntry struct {
 	RequestID     string           `json:"request_id"`
@@ -126,7 +129,7 @@ func (w *mutationBatchState) prepare(requests []*mutationRequest) ([]mutationRes
 		}
 		w.end++
 		w.records[q.id] = record.Revision
-		w.receipts[q.mutation.RequestID] = receipt{Digest: q.digest, Record: record}
+		w.receipts[q.mutation.RequestID] = receipt{Digest: q.digest, Record: record, CreatedMS: time.Now().UnixMilli()}
 		batch.Entries = append(batch.Entries, mutationLogEntry{RequestID: q.mutation.RequestID, Digest: q.digest, Record: record, PreviousIndex: prevIndex})
 		results[i].record = record
 	}
@@ -134,4 +137,21 @@ func (w *mutationBatchState) prepare(requests []*mutationRequest) ([]mutationRes
 		w.number = batch.Number
 	}
 	return results, batch, nil
+}
+
+// PruneReceipts evicts expired in-memory idempotency receipts older than ttl
+// so the writer's receipt map stays strictly memory-bounded.
+func (w *mutationBatchState) PruneReceipts(nowMS int64, ttl time.Duration) int {
+	if ttl <= 0 || len(w.receipts) == 0 {
+		return 0
+	}
+	cutoff := nowMS - ttl.Milliseconds()
+	removed := 0
+	for reqID, ack := range w.receipts {
+		if ack.CreatedMS > 0 && ack.CreatedMS <= cutoff {
+			delete(w.receipts, reqID)
+			removed++
+		}
+	}
+	return removed
 }

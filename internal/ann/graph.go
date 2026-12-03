@@ -72,6 +72,33 @@ func NewWithMetric(d, m, ef int, metric string) (*Graph, error) {
 	runtime.SetFinalizer(h, func(h *handle) { C.ann_free(h.p) })
 	return &Graph{h: h, dimension: d}, nil
 }
+
+// OpenMmap maps an immutable HNSW graph slice [offset, offset+length) directly
+// from a local file via read-only mmap without copying level0 vectors or links.
+func OpenMmap(path string, offset, length uint64, d int, metric string) (*Graph, error) {
+	if d < 1 || d > 4096 {
+		return nil, errors.New("invalid graph dimension")
+	}
+	var metricCode C.int
+	switch metric {
+	case "", MetricL2:
+		metricCode = 0
+	case MetricIP, MetricCosine:
+		metricCode = 1
+	default:
+		return nil, errors.New("unsupported distance metric")
+	}
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	var err *C.char
+	p := C.ann_open_mmap(cpath, C.uint64_t(offset), C.uint64_t(length), C.int(d), metricCode, &err)
+	if e := nativeError(err); e != nil {
+		return nil, e
+	}
+	h := &handle{p: p}
+	runtime.SetFinalizer(h, func(h *handle) { C.ann_free(h.p) })
+	return &Graph{h: h, dimension: d}, nil
+}
 func (g *Graph) Add(id uint64, v []float32) error {
 	if len(v) != g.dimension {
 		return errors.New("invalid vector dimension")
@@ -88,10 +115,19 @@ func (g *Graph) Search(v []float32, k, ef int) ([]uint64, int, error) {
 // When allowBits is non-nil, only labels with bit (label>>6, label&63) set are
 // eligible for the result set while non-matching nodes remain traversable bridges.
 func (g *Graph) SearchFiltered(v []float32, k, ef int, allowBits []uint64) ([]uint64, int, error) {
+	ids, _, count, err := g.SearchFilteredWithDists(v, k, ef, allowBits)
+	return ids, count, err
+}
+
+// SearchFilteredWithDists returns both matching labels and their exact float32
+// HNSW space distances computed natively in C++, avoiding per-candidate CGO
+// vector fetches when scoring in float32 mode.
+func (g *Graph) SearchFilteredWithDists(v []float32, k, ef int, allowBits []uint64) ([]uint64, []float32, int, error) {
 	if len(v) != g.dimension || k < 1 || k > 100000 || ef < 1 || ef > 100000 {
-		return nil, 0, errors.New("invalid search arguments")
+		return nil, nil, 0, errors.New("invalid search arguments")
 	}
 	ids := make([]uint64, k)
+	dists := make([]float32, k)
 	var n C.int
 	var count C.uint64_t
 	var bitsPtr *C.uint64_t
@@ -106,13 +142,13 @@ func (g *Graph) SearchFiltered(v []float32, k, ef int, allowBits []uint64) ([]ui
 			words = C.uint64_t(len(allowBits))
 		}
 	}
-	e := nativeError(C.ann_search_filtered(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), C.int(k), C.int(ef), bitsPtr, words, (*C.uint64_t)(unsafe.Pointer(&ids[0])), &n, &count))
+	e := nativeError(C.ann_search_filtered_dists(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), C.int(k), C.int(ef), bitsPtr, words, (*C.uint64_t)(unsafe.Pointer(&ids[0])), (*C.float)(unsafe.Pointer(&dists[0])), &n, &count))
 	runtime.KeepAlive(g.h)
 	runtime.KeepAlive(allowBits)
 	if e != nil {
-		return nil, 0, e
+		return nil, nil, 0, e
 	}
-	return ids[:int(n)], int(count), nil
+	return ids[:int(n)], dists[:int(n)], int(count), nil
 }
 func (g *Graph) Export() ([]byte, error) {
 	f, e := os.CreateTemp("", "vector-hnsw-*.bin")

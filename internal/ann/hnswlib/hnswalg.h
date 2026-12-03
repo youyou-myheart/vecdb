@@ -69,6 +69,7 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     mutable std::atomic<long> metric_hops{0};
 
     bool allow_replace_deleted_ = false;  // flag to replace deleted elements (marked as deleted) during insertions
+    bool owns_memory_ = true;             // false when data_level0_memory_ and linkLists_[i] point into read-only mmap
 
     std::mutex deleted_elements_lock;  // lock for deleted_elements
     std::unordered_set<tableint> deleted_elements;  // contains internal ids of deleted elements
@@ -152,15 +153,21 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
     }
 
     void clear() {
-        free(data_level0_memory_);
-        data_level0_memory_ = nullptr;
-        for (tableint i = 0; i < cur_element_count; i++) {
-            if (element_levels_[i] > 0)
-                free(linkLists_[i]);
+        if (owns_memory_) {
+            free(data_level0_memory_);
+            if (linkLists_ != nullptr) {
+                for (tableint i = 0; i < cur_element_count; i++) {
+                    if (i < element_levels_.size() && element_levels_[i] > 0)
+                        free(linkLists_[i]);
+                }
+            }
         }
+        data_level0_memory_ = nullptr;
         free(linkLists_);
         linkLists_ = nullptr;
         cur_element_count = 0;
+        element_levels_.clear();
+        owns_memory_ = true;
         visited_list_pool_.reset(nullptr);
     }
 
@@ -833,6 +840,176 @@ class HierarchicalNSW : public AlgorithmInterface<dist_t> {
 
         input.close();
 
+        return;
+    }
+
+    // Zero-copy read-only loader over an externally-owned immutable memory buffer (e.g. mmap).
+    // The caller must keep [buf, buf+len) valid until this HierarchicalNSW is destroyed.
+    void loadIndexMemory(const char *buf, size_t len, SpaceInterface<dist_t> *s) {
+        clear();
+        if (buf == nullptr || len < 96) {
+            throw std::runtime_error("truncated mmap graph buffer");
+        }
+        size_t pos = 0;
+        auto read_pod = [&](auto &dst) {
+            if (pos + sizeof(dst) > len) {
+                throw std::runtime_error("truncated mmap graph header");
+            }
+            memcpy(&dst, buf + pos, sizeof(dst));
+            pos += sizeof(dst);
+        };
+
+        size_t l_offsetLevel0 = 0, l_max_elements = 0, l_count = 0;
+        size_t l_size_data = 0, l_label_offset = 0, l_offsetData = 0;
+        int l_maxlevel = -1;
+        tableint l_enterpoint = 0;
+        size_t l_maxM = 0, l_maxM0 = 0, l_M = 0, l_ef_construction = 0;
+        double l_mult = 0;
+
+        read_pod(l_offsetLevel0);
+        read_pod(l_max_elements);
+        read_pod(l_count);
+        read_pod(l_size_data);
+        read_pod(l_label_offset);
+        read_pod(l_offsetData);
+        read_pod(l_maxlevel);
+        read_pod(l_enterpoint);
+        read_pod(l_maxM);
+        read_pod(l_maxM0);
+        read_pod(l_M);
+        read_pod(l_mult);
+        read_pod(l_ef_construction);
+
+        size_t l_data_size = s->get_data_size();
+        size_t l_size_links_per = l_maxM * sizeof(tableint) + sizeof(linklistsizeint);
+        size_t l_size_links0 = l_maxM0 * sizeof(tableint) + sizeof(linklistsizeint);
+
+        size_t expected_stride = l_size_links0 + l_data_size + sizeof(labeltype);
+        if (l_offsetLevel0 != 0 || l_M < 2 || l_M > 64 || l_maxM != l_M || l_maxM0 != 2 * l_M ||
+            l_offsetData != l_size_links0 || l_label_offset != l_size_links0 + l_data_size ||
+            l_size_data != expected_stride) {
+            throw std::runtime_error("invalid mmap graph header");
+        }
+        if (l_count > 0 && (l_size_data == 0 || l_count > (len - pos) / l_size_data)) {
+            throw std::runtime_error("mmap graph level0 out of bounds");
+        }
+        if (l_count == 0) {
+            if (l_maxlevel != -1 || l_enterpoint != static_cast<tableint>(-1)) {
+                throw std::runtime_error("invalid empty mmap graph");
+            }
+        } else if (l_maxlevel < 0 || l_maxlevel > 64 || l_enterpoint >= l_count) {
+            throw std::runtime_error("invalid mmap graph entry point");
+        }
+        size_t level0_bytes = l_count * l_size_data;
+        const char *level0_ptr = buf + pos;
+        pos += level0_bytes;
+
+        // Validate level0 adjacency lists before trusting mapped pointers.
+        for (size_t i = 0; i < l_count; i++) {
+            const char *row = level0_ptr + i * l_size_data;
+            unsigned int nlinks = 0;
+            memcpy(&nlinks, row, sizeof(unsigned int));
+            if (nlinks > l_maxM0) {
+                throw std::runtime_error("invalid mmap level0 link count");
+            }
+            for (unsigned int k = 0; k < nlinks; k++) {
+                tableint nb = 0;
+                memcpy(&nb, row + sizeof(unsigned int) + k * sizeof(tableint), sizeof(tableint));
+                if (nb >= l_count) {
+                    throw std::runtime_error("invalid mmap level0 neighbor");
+                }
+            }
+        }
+
+        std::vector<int> local_levels(l_count, 0);
+        char **lists = nullptr;
+        if (l_count > 0) {
+            lists = (char **) calloc(l_count, sizeof(void *));
+            if (lists == nullptr) {
+                throw std::runtime_error("failed to allocate mmap link pointer array");
+            }
+        }
+        // Parse upper layers and validate bounds before mutating any member fields.
+        for (size_t i = 0; i < l_count; i++) {
+            if (pos + sizeof(unsigned int) > len) {
+                free(lists);
+                throw std::runtime_error("truncated mmap upper link header");
+            }
+            unsigned int linkListSize = 0;
+            memcpy(&linkListSize, buf + pos, sizeof(unsigned int));
+            pos += sizeof(unsigned int);
+            if (linkListSize > len - pos || (linkListSize % l_size_links_per) != 0) {
+                free(lists);
+                throw std::runtime_error("invalid mmap upper link list");
+            }
+            if (linkListSize > 0) {
+                int lvls = static_cast<int>(linkListSize / l_size_links_per);
+                if (lvls > l_maxlevel) {
+                    free(lists);
+                    throw std::runtime_error("mmap upper level exceeds maxlevel");
+                }
+                for (int l = 0; l < lvls; l++) {
+                    const char *lrow = buf + pos + static_cast<size_t>(l) * l_size_links_per;
+                    unsigned int nlinks = 0;
+                    memcpy(&nlinks, lrow, sizeof(unsigned int));
+                    if (nlinks > l_maxM) {
+                        free(lists);
+                        throw std::runtime_error("invalid mmap upper link count");
+                    }
+                    for (unsigned int k = 0; k < nlinks; k++) {
+                        tableint nb = 0;
+                        memcpy(&nb, lrow + sizeof(unsigned int) + k * sizeof(tableint), sizeof(tableint));
+                        if (nb >= l_count) {
+                            free(lists);
+                            throw std::runtime_error("invalid mmap upper neighbor");
+                        }
+                    }
+                }
+                local_levels[i] = lvls;
+                lists[i] = const_cast<char *>(buf + pos);
+                pos += linkListSize;
+            }
+        }
+        if (pos != len) {
+            free(lists);
+            throw std::runtime_error("trailing bytes in mmap graph buffer");
+        }
+
+        // All validation passed; commit state atomically (no-throw / safe cleanup).
+        offsetLevel0_ = l_offsetLevel0;
+        max_elements_ = l_count > 0 ? l_count : 1;
+        cur_element_count = l_count;
+        size_data_per_element_ = l_size_data;
+        label_offset_ = l_label_offset;
+        offsetData_ = l_offsetData;
+        maxlevel_ = l_maxlevel;
+        enterpoint_node_ = l_enterpoint;
+        maxM_ = l_maxM;
+        maxM0_ = l_maxM0;
+        M_ = l_M;
+        mult_ = l_mult;
+        ef_construction_ = l_ef_construction;
+        data_size_ = l_data_size;
+        fstdistfunc_ = s->get_dist_func();
+        dist_func_param_ = s->get_dist_func_param();
+        size_links_per_element_ = l_size_links_per;
+        size_links_level0_ = l_size_links0;
+        owns_memory_ = false;
+        data_level0_memory_ = l_count > 0 ? const_cast<char *>(level0_ptr) : nullptr;
+        linkLists_ = lists;
+        element_levels_.swap(local_levels);
+        revSize_ = 1.0 / mult_;
+        ef_ = 10;
+        num_deleted_ = 0;
+        label_lookup_.clear();
+        label_lookup_.reserve(l_count);
+        visited_list_pool_.reset(new VisitedListPool(1, max_elements_));
+        for (size_t i = 0; i < l_count; i++) {
+            label_lookup_[getExternalLabel(i)] = static_cast<tableint>(i);
+            if (isMarkedDeleted(i)) {
+                num_deleted_ += 1;
+            }
+        }
         return;
     }
 
