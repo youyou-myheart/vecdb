@@ -127,18 +127,41 @@ func (c *ClusterService) completedIn(ctx context.Context, tx dataReader, d DataP
 }
 
 func (c *ClusterService) eventBelongsTo(e LogEvent, id IndexPartitionID) bool {
-	return e.Record.Deleted || c.layout.Routing.target(e.Record.Vector) == id || e.PreviousIndex == id
+	if e.Record.Deleted {
+		return true
+	}
+	if e.PreviousIndex == id {
+		return true
+	}
+	for _, target := range c.layout.Routing.WriteTargets(e.Record.Vector) {
+		if target == id {
+			return true
+		}
+	}
+	return false
 }
 
 func (c *ClusterService) eventTargets(e LogEvent) []IndexPartitionID {
 	if e.Record.Deleted {
+		if c.layout.Routing != nil && c.layout.Routing.IsDynamic() {
+			return c.layout.Routing.ActiveShardIDs()
+		}
 		return c.router.QueryIndexes(Search{})
 	}
-	dest := c.layout.Routing.target(e.Record.Vector)
-	if e.PreviousIndex != "" && e.PreviousIndex != dest {
-		return []IndexPartitionID{dest, e.PreviousIndex}
+	targets := c.layout.Routing.WriteTargets(e.Record.Vector)
+	if e.PreviousIndex != "" {
+		found := false
+		for _, t := range targets {
+			if t == e.PreviousIndex {
+				found = true
+				break
+			}
+		}
+		if !found {
+			targets = append(targets, e.PreviousIndex)
+		}
 	}
-	return []IndexPartitionID{dest}
+	return targets
 }
 func completedPrefix(events []LogEvent, start uint64, targets func(LogEvent) []IndexPartitionID, commits map[IndexPartitionID]uint64) uint64 {
 	for _, e := range events {

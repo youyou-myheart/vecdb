@@ -11,14 +11,31 @@ import (
 	"strings"
 )
 
-// ClusterRouting is immutable within a namespace. Worker placement/epochs are
-// deliberately absent: failover must not change a vector's logical destination.
+// ClusterRouting describes semantic centroid routing for a namespace.
+// Version 1 uses immutable position-indexed Centers (1..64); Version 2+ uses
+// stable ClusterShards (1..4096) with online Split/Merge lifecycle states.
 type ClusterRouting struct {
-	Version uint64      `json:"version"`
-	Centers [][]float64 `json:"centers"`
+	Version     uint64         `json:"version"`
+	Metric      string         `json:"metric,omitempty"`
+	NextShardID uint64         `json:"next_shard_id,omitempty"`
+	Centers     [][]float64    `json:"centers,omitempty"`
+	Shards      []ClusterShard `json:"shards,omitempty"`
+}
+
+func (r *ClusterRouting) IsDynamic() bool {
+	return r != nil && (len(r.Shards) > 0 || r.Version >= 2)
 }
 
 func (r *ClusterRouting) validate(d int) error {
+	if r == nil {
+		return errors.New("missing cluster routing")
+	}
+	if !validMetric(r.Metric) {
+		return errors.New("unsupported routing metric")
+	}
+	if r.IsDynamic() {
+		return r.validateDynamic(d)
+	}
 	if r.Version != 1 || len(r.Centers) < 1 || len(r.Centers) > 64 {
 		return errors.New("routing requires version=1 and 1..64 centers")
 	}
@@ -30,9 +47,12 @@ func (r *ClusterRouting) validate(d int) error {
 	return nil
 }
 func (r *ClusterRouting) target(v []float64) IndexPartitionID {
+	if r.IsDynamic() {
+		return r.targetDynamic(v)
+	}
 	best, distance := 0, math.Inf(1)
 	for n, c := range r.Centers {
-		score := l2(v, c)
+		score := metricDistance(r.Metric, v, c)
 		if score < distance {
 			best, distance = n, score
 		}

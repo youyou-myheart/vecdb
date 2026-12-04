@@ -193,6 +193,15 @@ func main() {
 		}
 	}()
 	var handler http.Handler = newHandler(service, service, dim, token, env("NAMESPACE", "demo/default"))
+	mgr, mgrErr := vector.NewCollectionManager(repo, objects, nil)
+	if mgrErr != nil {
+		log.Fatal(mgrErr)
+	}
+	defer mgr.Close()
+	if err := mgr.Catalog().Load(ctx); err != nil {
+		log.Printf("catalog load skipped: %v", err)
+	}
+	handler = newMultiTenantHandler(handler, mgr, token)
 	if cluster != nil {
 		handler = cluster.WrapHandler(handler)
 	}
