@@ -61,8 +61,37 @@ type globalRecordState struct {
 }
 
 type managedShard struct {
-	idx      *SegmentedIndex
-	inFlight sync.WaitGroup
+	idx        *SegmentedIndex
+	inFlightMu sync.RWMutex
+	writeMu    sync.RWMutex
+	retired    atomic.Bool
+}
+
+func (m *managedShard) tryAcquireRead() bool {
+	m.inFlightMu.RLock()
+	if m.retired.Load() {
+		m.inFlightMu.RUnlock()
+		return false
+	}
+	return true
+}
+
+func (m *managedShard) releaseRead() {
+	m.inFlightMu.RUnlock()
+}
+
+func (m *managedShard) drainAndClose() {
+	m.retired.Store(true)
+	m.inFlightMu.Lock()
+	m.inFlightMu.Unlock()
+	_ = m.idx.Close()
+}
+
+type shardView struct {
+	routing   *ClusterRouting
+	shards    map[IndexPartitionID]*managedShard
+	queryable map[IndexPartitionID]*managedShard
+	closed    bool
 }
 
 // DynamicShardedIndex manages a dynamic collection of SegmentedIndex shards
@@ -71,6 +100,8 @@ type managedShard struct {
 // with Dual-Dispatch tail convergence and continuous MinVisible guarantees.
 type DynamicShardedIndex struct {
 	mu          sync.RWMutex
+	recMu       sync.RWMutex
+	view        atomic.Pointer[shardView]
 	closed      bool
 	dimension   int
 	config      IndexConfig
@@ -86,6 +117,29 @@ type DynamicShardedIndex struct {
 	namespace   string
 	taskSeq     atomic.Uint64
 	activeTasks int
+}
+
+func (d *DynamicShardedIndex) publishViewLocked() {
+	shardsCopy := make(map[IndexPartitionID]*managedShard, len(d.shards))
+	for id, ms := range d.shards {
+		shardsCopy[id] = ms
+	}
+	queryable := make(map[IndexPartitionID]*managedShard, len(d.shards))
+	if d.routing != nil {
+		for _, s := range d.routing.Shards {
+			if isQueryableShardState(s.State) {
+				if ms := d.shards[s.ID]; ms != nil {
+					queryable[s.ID] = ms
+				}
+			}
+		}
+	}
+	d.view.Store(&shardView{
+		routing:   d.routing,
+		shards:    shardsCopy,
+		queryable: queryable,
+		closed:    d.closed,
+	})
 }
 
 func NewDynamicShardedIndex(
@@ -164,7 +218,7 @@ func NewDynamicShardedIndex(
 		shards[s.ID] = &managedShard{idx: idx}
 	}
 
-	return &DynamicShardedIndex{
+	d := &DynamicShardedIndex{
 		dimension:  dim,
 		config:     cfg,
 		segPolicy:  segPolicy,
@@ -177,7 +231,9 @@ func NewDynamicShardedIndex(
 		ownsCache:  ownsCache,
 		objects:    objects,
 		namespace:  namespace,
-	}, nil
+	}
+	d.publishViewLocked()
+	return d, nil
 }
 
 func (d *DynamicShardedIndex) Close() error {
@@ -189,11 +245,11 @@ func (d *DynamicShardedIndex) Close() error {
 	d.closed = true
 	shards := d.shards
 	d.shards = nil
+	d.publishViewLocked()
 	d.mu.Unlock()
 
 	for _, s := range shards {
-		s.inFlight.Wait()
-		_ = s.idx.Close()
+		s.drainAndClose()
 	}
 	if d.ownsCache && d.cache != nil {
 		return d.cache.Close()
@@ -233,8 +289,8 @@ func (d *DynamicShardedIndex) LiveCounts() map[IndexPartitionID]int {
 }
 
 func (d *DynamicShardedIndex) TotalLive() int {
-	d.mu.RLock()
-	defer d.mu.RUnlock()
+	d.recMu.RLock()
+	defer d.recMu.RUnlock()
 	total := 0
 	for _, st := range d.records {
 		if !st.deleted {
@@ -246,117 +302,191 @@ func (d *DynamicShardedIndex) TotalLive() int {
 
 // Apply routes each record to its current WriteTargets (including Dual-Dispatch
 // targets during Split/Merge) and emits targeted cross-cluster tombstones to
-// any previous owner shard.
+// any previous owner shard. C++ graph insertion runs outside the global topology
+// and record locks so concurrent Search queries never stall behind writes.
 func (d *DynamicShardedIndex) Apply(batch []Record) error {
 	if err := validateBatch(batch, d.dimension); err != nil {
 		return err
 	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
+	d.mu.RLock()
 	if d.closed {
+		d.mu.RUnlock()
 		return errors.New("dynamic sharded index closed")
 	}
 
+	d.recMu.RLock()
 	// Coalesce batch to highest revision strictly newer than global state.
 	latest := make(map[string]Record, len(batch))
+	prevStates := make(map[string]globalRecordState, len(batch))
 	for _, r := range batch {
-		if r.Revision > d.records[r.ID].revision && r.Revision > latest[r.ID].Revision {
+		cur := d.records[r.ID]
+		if r.Revision > cur.revision && r.Revision > latest[r.ID].Revision {
 			latest[r.ID] = r
+			prevStates[r.ID] = cur
 		}
 	}
+	d.recMu.RUnlock()
 	if len(latest) == 0 {
+		d.mu.RUnlock()
 		return nil
 	}
 
-	perShard := make(map[IndexPartitionID][]Record)
+	type shardWrite struct {
+		ms   *managedShard
+		recs []Record
+	}
+	perShard := make(map[IndexPartitionID]*shardWrite, 2)
+	addTarget := func(id IndexPartitionID, rec Record) {
+		sw := perShard[id]
+		if sw == nil {
+			ms := d.shards[id]
+			if ms == nil {
+				return
+			}
+			sw = &shardWrite{ms: ms}
+			perShard[id] = sw
+		}
+		sw.recs = append(sw.recs, rec)
+	}
+
+	newStates := make(map[string]globalRecordState, len(latest))
 	for _, r := range latest {
-		prev := d.records[r.ID]
+		prev := prevStates[r.ID]
 		if r.Deleted {
 			tomb := Record{ID: r.ID, Revision: r.Revision, Deleted: true}
 			for id := range d.shards {
-				perShard[id] = append(perShard[id], tomb)
+				addTarget(id, tomb)
 			}
-			d.records[r.ID] = globalRecordState{revision: r.Revision, deleted: true}
+			newStates[r.ID] = globalRecordState{revision: r.Revision, deleted: true}
 			continue
 		}
 		targets := d.routing.WriteTargets(r.Vector)
 		if len(targets) == 0 {
+			d.mu.RUnlock()
 			return errors.New("no write target in dynamic routing")
 		}
 		primary := targets[0]
-		inTargets := make(map[IndexPartitionID]bool, len(targets))
 		for _, tid := range targets {
-			perShard[tid] = append(perShard[tid], r)
-			inTargets[tid] = true
+			addTarget(tid, r)
 		}
 		// Targeted tombstone to old shard on cross-cluster move.
-		if prev.revision > 0 && !prev.deleted && prev.shard != "" && !inTargets[prev.shard] {
-			if _, ok := d.shards[prev.shard]; ok {
-				perShard[prev.shard] = append(perShard[prev.shard], Record{ID: r.ID, Revision: r.Revision, Deleted: true})
+		if prev.revision > 0 && !prev.deleted && prev.shard != "" {
+			moved := true
+			for _, tid := range targets {
+				if tid == prev.shard {
+					moved = false
+					break
+				}
+			}
+			if moved {
+				addTarget(prev.shard, Record{ID: r.ID, Revision: r.Revision, Deleted: true})
 			}
 		}
-		d.records[r.ID] = globalRecordState{revision: r.Revision, deleted: false, shard: primary}
+		newStates[r.ID] = globalRecordState{revision: r.Revision, deleted: false, shard: primary}
 	}
 
-	for id, recs := range perShard {
-		ms := d.shards[id]
-		if ms == nil {
-			continue
+	// Pin target shards before releasing d.mu so Retire/Close drains cleanly
+	// and Split/Merge Catchup waits for any pre-prepare in-flight writes.
+	pinned := make([]*managedShard, 0, len(perShard))
+	for _, sw := range perShard {
+		sw.ms.inFlightMu.RLock()
+		sw.ms.writeMu.RLock()
+		pinned = append(pinned, sw.ms)
+	}
+	d.mu.RUnlock()
+	defer func() {
+		for _, ms := range pinned {
+			ms.writeMu.RUnlock()
+			ms.inFlightMu.RUnlock()
 		}
-		if err := ms.idx.Apply(recs); err != nil {
+	}()
+
+	for _, sw := range perShard {
+		if err := sw.ms.idx.Apply(sw.recs); err != nil {
 			return err
 		}
 	}
+
+	// Publish global visibility state strictly AFTER index apply succeeds so
+	// MinVisible never observes a revision before it is searchable.
+	d.recMu.Lock()
+	for id, st := range newStates {
+		if st.revision > d.records[id].revision {
+			d.records[id] = st
+		}
+	}
+	d.recMu.Unlock()
 	return nil
 }
 
 // Search fans out across queryable shards ordered by closest centroid (or caller's
 // explicit IndexPartitions), enforces continuous MinVisible across topology cutovers,
-// and deduplicates merged Top-K hits.
+// and deduplicates merged Top-K hits. Uses a lock-free atomic shardView snapshot
+// on the hot path so reads never contend with d.mu.
 func (d *DynamicShardedIndex) Search(q Search) ([]Hit, QueryStats, error) {
 	if err := validateQuery(q, d.dimension); err != nil {
 		return nil, QueryStats{}, err
 	}
-	d.mu.RLock()
-	if d.closed {
-		d.mu.RUnlock()
-		return nil, QueryStats{}, errors.New("dynamic sharded index closed")
-	}
 	if q.MinVisible != nil {
-		if d.records[q.MinVisible.ID].revision < q.MinVisible.Revision {
-			d.mu.RUnlock()
+		d.recMu.RLock()
+		visible := d.records[q.MinVisible.ID].revision >= q.MinVisible.Revision
+		d.recMu.RUnlock()
+		if !visible {
 			return nil, QueryStats{}, ErrNotVisible
 		}
 	}
 
-	orderedIDs := d.routing.QueryShards(q.Vector)
-	if len(q.IndexPartitions) > 0 {
-		allowed := make(map[IndexPartitionID]bool, len(orderedIDs))
-		for _, id := range orderedIDs {
-			allowed[id] = true
+	var stackTargets [4]*managedShard
+	var targetShards []*managedShard
+	for {
+		v := d.view.Load()
+		if v == nil || v.closed {
+			return nil, QueryStats{}, errors.New("dynamic sharded index closed")
 		}
-		filtered := make([]IndexPartitionID, 0, len(q.IndexPartitions))
-		for _, id := range q.IndexPartitions {
-			if !allowed[id] {
-				d.mu.RUnlock()
-				return nil, QueryStats{}, ErrInvalidSearchPartitions
+		targetShards = stackTargets[:0]
+		raced := false
+		if len(q.IndexPartitions) > 0 {
+			for _, id := range q.IndexPartitions {
+				ms := v.queryable[id]
+				if ms == nil {
+					for _, held := range targetShards {
+						held.releaseRead()
+					}
+					return nil, QueryStats{}, ErrInvalidSearchPartitions
+				}
+				if !ms.tryAcquireRead() {
+					raced = true
+					break
+				}
+				targetShards = append(targetShards, ms)
 			}
-			filtered = append(filtered, id)
+		} else {
+			var orderedIDs []IndexPartitionID
+			if len(q.VectorF32) > 0 {
+				orderedIDs = v.routing.QueryShardsF32(q.VectorF32)
+			} else {
+				orderedIDs = v.routing.QueryShards(q.Vector)
+			}
+			for _, id := range orderedIDs {
+				if ms := v.shards[id]; ms != nil {
+					if !ms.tryAcquireRead() {
+						raced = true
+						break
+					}
+					targetShards = append(targetShards, ms)
+				}
+			}
 		}
-		orderedIDs = filtered
-	}
-
-	targetShards := make([]*managedShard, 0, len(orderedIDs))
-	for _, id := range orderedIDs {
-		if s := d.shards[id]; s != nil {
-			s.inFlight.Add(1)
-			targetShards = append(targetShards, s)
+		if !raced {
+			break
+		}
+		for _, held := range targetShards {
+			held.releaseRead()
 		}
 	}
-	d.mu.RUnlock()
 	defer func() {
 		for _, s := range targetShards {
-			s.inFlight.Done()
+			s.releaseRead()
 		}
 	}()
 
@@ -364,28 +494,58 @@ func (d *DynamicShardedIndex) Search(q Search) ([]Hit, QueryStats, error) {
 	subQ.MinVisible = nil
 	subQ.IndexPartitions = nil
 
+	// Fast path: single target shard avoids bestByID map and goroutine fan-out.
+	if len(targetShards) == 1 {
+		hits, stats, err := targetShards[0].idx.SearchWithStats(subQ)
+		if err != nil {
+			return nil, stats, err
+		}
+		if stats.Plan == "" {
+			stats.Plan = "exact"
+		}
+		if len(hits) == 0 {
+			return hits, stats, nil
+		}
+		d.recMu.RLock()
+		n := 0
+		for _, h := range hits {
+			st := d.records[h.ID]
+			if st.deleted || h.Revision < st.revision {
+				continue
+			}
+			hits[n] = h
+			n++
+		}
+		d.recMu.RUnlock()
+		return hits[:n], stats, nil
+	}
+
 	type shardRes struct {
 		hits  []Hit
 		stats QueryStats
 		err   error
 	}
-	results := make([]shardRes, len(targetShards))
-	if len(targetShards) <= 1 {
-		for i, s := range targetShards {
-			results[i].hits, results[i].stats, results[i].err = s.idx.SearchWithStats(subQ)
-		}
+	var stackRes [4]shardRes
+	var results []shardRes
+	if len(targetShards) <= len(stackRes) {
+		results = stackRes[:len(targetShards)]
 	} else {
-		var wg sync.WaitGroup
-		wg.Add(len(targetShards) - 1)
-		for i := 1; i < len(targetShards); i++ {
-			go func(idx int, seg *SegmentedIndex) {
-				defer wg.Done()
-				results[idx].hits, results[idx].stats, results[idx].err = seg.SearchWithStats(subQ)
-			}(i, targetShards[i].idx)
-		}
-		results[0].hits, results[0].stats, results[0].err = targetShards[0].idx.SearchWithStats(subQ)
-		wg.Wait()
+		results = make([]shardRes, len(targetShards))
 	}
+	if len(targetShards) == 0 {
+		return nil, QueryStats{Plan: "exact"}, nil
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(len(targetShards) - 1)
+	for i := 1; i < len(targetShards); i++ {
+		go func(idx int, seg *SegmentedIndex) {
+			defer wg.Done()
+			results[idx].hits, results[idx].stats, results[idx].err = seg.SearchWithStats(subQ)
+		}(i, targetShards[i].idx)
+	}
+	results[0].hits, results[0].stats, results[0].err = targetShards[0].idx.SearchWithStats(subQ)
+	wg.Wait()
 
 	var totalStats QueryStats
 	bestByID := make(map[string]Hit, q.K*2)
@@ -412,7 +572,7 @@ func (d *DynamicShardedIndex) Search(q Search) ([]Hit, QueryStats, error) {
 	}
 
 	// Filter against latest global version/tombstone state to prevent stale cross-cutover hits.
-	d.mu.RLock()
+	d.recMu.RLock()
 	merged := make([]Hit, 0, len(bestByID))
 	for _, h := range bestByID {
 		st := d.records[h.ID]
@@ -421,7 +581,7 @@ func (d *DynamicShardedIndex) Search(q Search) ([]Hit, QueryStats, error) {
 		}
 		merged = append(merged, h)
 	}
-	d.mu.RUnlock()
+	d.recMu.RUnlock()
 
 	sort.Slice(merged, func(a, b int) bool {
 		if merged[a].Distance == merged[b].Distance {
@@ -529,6 +689,7 @@ func (d *DynamicShardedIndex) PrepareSplit(ctx context.Context, parentID IndexPa
 	d.routing = next
 	d.shards[c1] = &managedShard{idx: idx1}
 	d.shards[c2] = &managedShard{idx: idx2}
+	d.publishViewLocked()
 	d.activeTasks++
 	nowMS := time.Now().UnixMilli()
 	task := &TopologyTask{
@@ -614,8 +775,16 @@ func (d *DynamicShardedIndex) SplitShard(ctx context.Context, parentID IndexPart
 		return TopologyTask{}, err
 	}
 
-	// Phase 3: CATCHUP — ensure any late records on parent are reflected on children (idempotent by Revision).
+	// Phase 3: CATCHUP — drain any pre-prepare in-flight writers on parent, then ensure
+	// any late records on parent are reflected on children (idempotent by Revision).
 	d.setTaskPhase(task.ID, PhaseCatchup)
+	d.mu.RLock()
+	parentMS := d.shards[parentID]
+	d.mu.RUnlock()
+	if parentMS != nil {
+		parentMS.writeMu.Lock()
+		parentMS.writeMu.Unlock()
+	}
 	tailRecs, err := parentIdx.Snapshot()
 	if err != nil {
 		return TopologyTask{}, err
@@ -717,6 +886,7 @@ func (d *DynamicShardedIndex) MergeShards(ctx context.Context, shardA, shardB In
 	}
 	d.routing = next
 	d.shards[targetID] = &managedShard{idx: targetIdx}
+	d.publishViewLocked()
 	d.activeTasks++
 	nowMS := time.Now().UnixMilli()
 	task := &TopologyTask{
@@ -780,8 +950,20 @@ func (d *DynamicShardedIndex) MergeShards(ctx context.Context, shardA, shardB In
 		}
 	}
 
-	// Phase 3: CATCHUP
+	// Phase 3: CATCHUP — drain any pre-prepare in-flight writers on source shards.
 	d.setTaskPhase(task.ID, PhaseCatchup)
+	d.mu.RLock()
+	msA := d.shards[shardA]
+	msB := d.shards[shardB]
+	d.mu.RUnlock()
+	if msA != nil {
+		msA.writeMu.Lock()
+		msA.writeMu.Unlock()
+	}
+	if msB != nil {
+		msB.writeMu.Lock()
+		msB.writeMu.Unlock()
+	}
 	tailA, err := idxA.Snapshot()
 	if err != nil {
 		return TopologyTask{}, err
@@ -852,8 +1034,10 @@ func (d *DynamicShardedIndex) cutoverTask(taskID string) error {
 		return err
 	}
 	d.routing = next
+	d.publishViewLocked()
 
 	// Update global recordShard ownership pointers for migrated live records.
+	d.recMu.Lock()
 	for id, st := range d.records {
 		if !st.deleted && sourceSet[st.shard] {
 			for _, tgt := range t.Targets {
@@ -870,6 +1054,7 @@ func (d *DynamicShardedIndex) cutoverTask(taskID string) error {
 			}
 		}
 	}
+	d.recMu.Unlock()
 
 	t.Phase = PhaseCutover
 	t.EpochEnd = next.Version
@@ -907,6 +1092,7 @@ func (d *DynamicShardedIndex) retireTask(taskID string) {
 		}
 	}
 	d.routing = next
+	d.publishViewLocked()
 	t.Phase = PhaseDone
 	t.UpdatedMS = time.Now().UnixMilli()
 	if d.activeTasks > 0 {
@@ -914,11 +1100,10 @@ func (d *DynamicShardedIndex) retireTask(taskID string) {
 	}
 	d.mu.Unlock()
 
-	// Wait only for in-flight reads that touched the retired source shard(s),
+	// Wait only for in-flight reads/writes that touched the retired source shard(s),
 	// never blocking on active reads hitting the new target shards.
 	for _, ms := range toClose {
-		ms.inFlight.Wait()
-		_ = ms.idx.Close()
+		ms.drainAndClose()
 	}
 }
 
@@ -964,6 +1149,7 @@ func (d *DynamicShardedIndex) AbortTask(taskID string, cause error) error {
 		}
 	}
 	d.routing = next
+	d.publishViewLocked()
 	t.Phase = PhaseAborted
 	if cause != nil {
 		t.Error = cause.Error()
@@ -975,8 +1161,7 @@ func (d *DynamicShardedIndex) AbortTask(taskID string, cause error) error {
 	d.mu.Unlock()
 
 	for _, ms := range toClose {
-		ms.inFlight.Wait()
-		_ = ms.idx.Close()
+		ms.drainAndClose()
 	}
 	return nil
 }

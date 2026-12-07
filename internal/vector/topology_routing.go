@@ -229,6 +229,80 @@ func (r *ClusterRouting) WriteTargets(v []float64) []IndexPartitionID {
 	return []IndexPartitionID{primary}
 }
 
+func metricDistanceF32ToF64(metric string, a []float32, b []float64) float64 {
+	switch metric {
+	case MetricIP:
+		var dot float64
+		for i, x := range a {
+			dot += float64(x) * b[i]
+		}
+		return 1.0 - dot
+	case MetricCosine:
+		var dot, na, nb float64
+		for i, x := range a {
+			fx := float64(x)
+			y := b[i]
+			dot += fx * y
+			na += fx * fx
+			nb += y * y
+		}
+		if na == 0 || nb == 0 {
+			return 1.0
+		}
+		return 1.0 - dot/(math.Sqrt(na)*math.Sqrt(nb))
+	default:
+		var sum float64
+		for i, x := range a {
+			diff := float64(x) - b[i]
+			sum += diff * diff
+		}
+		return sum
+	}
+}
+
+// QueryShardsF32 returns all queryable shards ranked closest-centroid-first for a float32 query vector.
+func (r *ClusterRouting) QueryShardsF32(v []float32) []IndexPartitionID {
+	type scored struct {
+		id   IndexPartitionID
+		dist float64
+	}
+	if !r.IsDynamic() {
+		list := make([]scored, len(r.Centers))
+		for i, c := range r.Centers {
+			list[i] = scored{id: IndexPartitionID(fmt.Sprintf("index-%04d", i)), dist: metricDistanceF32ToF64(r.Metric, v, c)}
+		}
+		sort.Slice(list, func(a, b int) bool {
+			if list[a].dist == list[b].dist {
+				return list[a].id < list[b].id
+			}
+			return list[a].dist < list[b].dist
+		})
+		out := make([]IndexPartitionID, len(list))
+		for i, s := range list {
+			out[i] = s.id
+		}
+		return out
+	}
+	list := make([]scored, 0, len(r.Shards))
+	for _, s := range r.Shards {
+		if !isQueryableShardState(s.State) {
+			continue
+		}
+		list = append(list, scored{id: s.ID, dist: metricDistanceF32ToF64(r.Metric, v, s.Centroid)})
+	}
+	sort.Slice(list, func(a, b int) bool {
+		if list[a].dist == list[b].dist {
+			return list[a].id < list[b].id
+		}
+		return list[a].dist < list[b].dist
+	})
+	out := make([]IndexPartitionID, len(list))
+	for i, s := range list {
+		out[i] = s.id
+	}
+	return out
+}
+
 // QueryShards returns all queryable shards ranked closest-centroid-first for v.
 func (r *ClusterRouting) QueryShards(v []float64) []IndexPartitionID {
 	type scored struct {

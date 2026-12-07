@@ -1,5 +1,8 @@
 #pragma once
 #include "hnswlib.h"
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NO_MANUAL_VECTORIZATION)
+#include <arm_neon.h>
+#endif
 
 namespace hnswlib {
 
@@ -339,6 +342,42 @@ InnerProductDistanceSIMD4ExtResiduals(const void *pVect1v, const void *pVect2v, 
 }
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON) && !defined(NO_MANUAL_VECTORIZATION)
+static float
+InnerProductNEON(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
+    const float *pVect1 = (const float *) pVect1v;
+    const float *pVect2 = (const float *) pVect2v;
+    size_t qty = *((size_t *) qty_ptr);
+
+    float32x4_t sum0 = vdupq_n_f32(0.0f);
+    float32x4_t sum1 = vdupq_n_f32(0.0f);
+    float32x4_t sum2 = vdupq_n_f32(0.0f);
+    float32x4_t sum3 = vdupq_n_f32(0.0f);
+
+    size_t i = 0;
+    for (; i + 16 <= qty; i += 16) {
+        sum0 = vfmaq_f32(sum0, vld1q_f32(pVect1 + i),      vld1q_f32(pVect2 + i));
+        sum1 = vfmaq_f32(sum1, vld1q_f32(pVect1 + i + 4),  vld1q_f32(pVect2 + i + 4));
+        sum2 = vfmaq_f32(sum2, vld1q_f32(pVect1 + i + 8),  vld1q_f32(pVect2 + i + 8));
+        sum3 = vfmaq_f32(sum3, vld1q_f32(pVect1 + i + 12), vld1q_f32(pVect2 + i + 12));
+    }
+    sum0 = vaddq_f32(vaddq_f32(sum0, sum1), vaddq_f32(sum2, sum3));
+    for (; i + 4 <= qty; i += 4) {
+        sum0 = vfmaq_f32(sum0, vld1q_f32(pVect1 + i), vld1q_f32(pVect2 + i));
+    }
+    float res = vaddvq_f32(sum0);
+    for (; i < qty; i++) {
+        res += pVect1[i] * pVect2[i];
+    }
+    return res;
+}
+
+static float
+InnerProductDistanceNEON(const void *pVect1v, const void *pVect2v, const void *qty_ptr) {
+    return 1.0f - InnerProductNEON(pVect1v, pVect2v, qty_ptr);
+}
+#endif
+
 class InnerProductSpace : public SpaceInterface<float> {
     DISTFUNC<float> fstdistfunc_;
     size_t data_size_;
@@ -377,6 +416,9 @@ class InnerProductSpace : public SpaceInterface<float> {
             fstdistfunc_ = InnerProductDistanceSIMD16ExtResiduals;
         else if (dim > 4)
             fstdistfunc_ = InnerProductDistanceSIMD4ExtResiduals;
+#elif defined(__aarch64__) && defined(__ARM_NEON) && !defined(NO_MANUAL_VECTORIZATION)
+        if (dim >= 4)
+            fstdistfunc_ = InnerProductDistanceNEON;
 #endif
         dim_ = dim;
         data_size_ = dim * sizeof(float);

@@ -32,14 +32,28 @@ type Backend interface {
 }
 type Server struct {
 	pb.UnimplementedVectorStoreServer
-	backend   Backend
-	namespace string
+	backend     Backend
+	collections *vector.CollectionManager
+	namespace   string
 }
 
 func New(b Backend, token, namespace string, gateway bool, options ...grpc.ServerOption) *grpc.Server {
+	return NewWithCollections(b, nil, token, namespace, gateway, options...)
+}
+
+func NewWithCollections(b Backend, mgr *vector.CollectionManager, token, namespace string, gateway bool, options ...grpc.ServerOption) *grpc.Server {
 	roles, ok := b.(interface{ HasRole(string) bool })
 	worker := ok && roles.HasRole(vector.RoleWorker)
 	options = append(options, grpc.MaxRecvMsgSize(1<<20), grpc.MaxSendMsgSize(64<<20), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		tenantCtx, isMultiTenant, err := authenticateTenantRPC(ctx, info.FullMethod, token, mgr)
+		if isMultiTenant {
+			if err != nil {
+				return nil, err
+			}
+			ctx, cancel := context.WithTimeout(tenantCtx, 30*time.Second)
+			defer cancel()
+			return handler(ctx, req)
+		}
 		values := metadata.ValueFromIncomingContext(ctx, "authorization")
 		if len(token) < 16 || len(values) != 1 || subtle.ConstantTimeCompare([]byte(values[0]), []byte("Bearer "+token)) != 1 {
 			return nil, status.Error(codes.Unauthenticated, "invalid API_TOKEN")
@@ -64,7 +78,7 @@ func New(b Backend, token, namespace string, gateway bool, options ...grpc.Serve
 		return handler(ctx, req)
 	}))
 	s := grpc.NewServer(options...)
-	pb.RegisterVectorStoreServer(s, &Server{backend: b, namespace: namespace})
+	pb.RegisterVectorStoreServer(s, &Server{backend: b, collections: mgr, namespace: namespace})
 	return s
 }
 func rpcError(err error) error {
@@ -84,6 +98,12 @@ func rpcError(err error) error {
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, vector.ErrInvalidList):
 		return status.Error(codes.InvalidArgument, err.Error())
+	case errors.Is(err, vector.ErrUnauthorized):
+		return status.Error(codes.Unauthenticated, err.Error())
+	case errors.Is(err, vector.ErrForbidden):
+		return status.Error(codes.PermissionDenied, err.Error())
+	case errors.Is(err, vector.ErrRateLimited), errors.Is(err, vector.ErrQuotaExceeded):
+		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, vector.ErrFollowerQueueFull):
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, vector.ErrFollowerReadUnsupported):
@@ -146,6 +166,21 @@ func (s *Server) Put(ctx context.Context, r *pb.PutRequest) (*pb.MutationRespons
 	if !validID(r.Id) || r.RequestId == "" || len(r.RequestId) > 256 {
 		return nil, status.Error(codes.InvalidArgument, "valid id and request_id required")
 	}
+	if tc, ok := tenantFromContext(ctx); ok {
+		dim, err := s.collections.Dimension(tc.tenantID, tc.collection)
+		if err != nil {
+			return nil, rpcError(err)
+		}
+		if e := vector.ValidateVector(r.Vector, dim); e != nil {
+			return nil, status.Error(codes.InvalidArgument, e.Error())
+		}
+		return mutation(s.collections.Mutate(ctx, tc.tenantID, tc.collection, r.Id, vector.Mutation{
+			RequestID:        r.RequestId,
+			Vector:           r.Vector,
+			Payload:          r.Payload,
+			ExpectedRevision: r.ExpectedRevision,
+		}, false))
+	}
 	if e := vector.ValidateVector(r.Vector, s.backend.VectorDimension()); e != nil {
 		return nil, status.Error(codes.InvalidArgument, e.Error())
 	}
@@ -154,6 +189,13 @@ func (s *Server) Put(ctx context.Context, r *pb.PutRequest) (*pb.MutationRespons
 func (s *Server) Get(ctx context.Context, r *pb.GetRequest) (*pb.Record, error) {
 	if !validID(r.Id) {
 		return nil, status.Error(codes.InvalidArgument, "invalid id")
+	}
+	if tc, ok := tenantFromContext(ctx); ok {
+		rec, e := s.collections.Get(tc.tenantID, tc.collection, r.Id)
+		if e != nil {
+			return nil, rpcError(e)
+		}
+		return record(rec), nil
 	}
 	rec, e := s.backend.Get(ctx, r.Id)
 	if e != nil {
@@ -165,6 +207,12 @@ func (s *Server) Delete(ctx context.Context, r *pb.DeleteRequest) (*pb.MutationR
 	if !validID(r.Id) || r.RequestId == "" || len(r.RequestId) > 256 {
 		return nil, status.Error(codes.InvalidArgument, "valid id and request_id required")
 	}
+	if tc, ok := tenantFromContext(ctx); ok {
+		return mutation(s.collections.Mutate(ctx, tc.tenantID, tc.collection, r.Id, vector.Mutation{
+			RequestID:        r.RequestId,
+			ExpectedRevision: r.ExpectedRevision,
+		}, true))
+	}
 	return s.applyMutation(ctx, r.Route, r.Id, vector.Mutation{RequestID: r.RequestId, ExpectedRevision: r.ExpectedRevision}, true)
 }
 func (s *Server) List(ctx context.Context, r *pb.ListRequest) (*pb.ListResponse, error) {
@@ -175,48 +223,75 @@ func (s *Server) List(ctx context.Context, r *pb.ListRequest) (*pb.ListResponse,
 	if limit > 1000 {
 		return nil, status.Error(codes.InvalidArgument, "limit must be 1..1000")
 	}
-	page, e := s.backend.ListRecords(ctx, vector.ListOptions{Limit: int(limit), Cursor: r.Cursor, IncludeDeleted: r.IncludeDeleted})
+	var page vector.RecordPage
+	var e error
+	if tc, ok := tenantFromContext(ctx); ok {
+		page, e = s.collections.List(tc.tenantID, tc.collection, vector.ListOptions{Limit: int(limit), Cursor: r.Cursor, IncludeDeleted: r.IncludeDeleted})
+	} else {
+		page, e = s.backend.ListRecords(ctx, vector.ListOptions{Limit: int(limit), Cursor: r.Cursor, IncludeDeleted: r.IncludeDeleted})
+	}
 	if e != nil {
 		return nil, rpcError(e)
 	}
-	result := &pb.ListResponse{NextCursor: page.NextCursor}
-	for _, v := range page.Records {
-		result.Records = append(result.Records, record(v))
+	result := &pb.ListResponse{NextCursor: page.NextCursor, Records: make([]*pb.Record, len(page.Records))}
+	for i, v := range page.Records {
+		result.Records[i] = record(v)
 	}
 	return result, nil
 }
 func (s *Server) Search(ctx context.Context, r *pb.SearchRequest) (*pb.SearchResponse, error) {
-	if e := vector.ValidateVector(r.Vector, s.backend.VectorDimension()); e != nil {
-		return nil, status.Error(codes.InvalidArgument, e.Error())
-	}
 	if r.K < 1 || r.K > 1000 || r.EfSearch > 4096 {
 		return nil, status.Error(codes.InvalidArgument, "k must be 1..1000; ef_search must be 0..4096")
 	}
 	q := vector.Search{Vector: r.Vector, K: int(r.K), Filter: r.Filter, Exact: r.Exact, EFSearch: int(r.EfSearch)}
-	for _, id := range r.IndexPartitions {
-		q.IndexPartitions = append(q.IndexPartitions, vector.IndexPartitionID(id))
+	if len(r.IndexPartitions) > 0 {
+		q.IndexPartitions = make([]vector.IndexPartitionID, len(r.IndexPartitions))
+		for i, id := range r.IndexPartitions {
+			q.IndexPartitions[i] = vector.IndexPartitionID(id)
+		}
 	}
 	if r.MinVisible != nil {
 		if !validID(r.MinVisible.Id) || r.MinVisible.Revision == 0 {
 			return nil, status.Error(codes.InvalidArgument, "invalid visibility token")
 		}
 		q.MinVisible = &vector.Token{ID: r.MinVisible.Id, Revision: r.MinVisible.Revision}
-		handler, owns := s.backend.(interface{ HandlesMinVisible() bool })
-		if !owns || !handler.HandlesMinVisible() {
-			if e := s.backend.Sync(ctx); e != nil {
-				return nil, rpcError(e)
+	}
+
+	var hits []vector.Hit
+	var e error
+	if tc, ok := tenantFromContext(ctx); ok {
+		dim, err := s.collections.Dimension(tc.tenantID, tc.collection)
+		if err != nil {
+			return nil, rpcError(err)
+		}
+		if e := vector.ValidateVector(r.Vector, dim); e != nil {
+			return nil, status.Error(codes.InvalidArgument, e.Error())
+		}
+		hits, _, e = s.collections.Search(ctx, tc.tenantID, tc.collection, q)
+	} else {
+		if e := vector.ValidateVector(r.Vector, s.backend.VectorDimension()); e != nil {
+			return nil, status.Error(codes.InvalidArgument, e.Error())
+		}
+		if q.MinVisible != nil {
+			handler, owns := s.backend.(interface{ HandlesMinVisible() bool })
+			if !owns || !handler.HandlesMinVisible() {
+				if e := s.backend.Sync(ctx); e != nil {
+					return nil, rpcError(e)
+				}
 			}
 		}
+		hits, e = s.backend.SearchContext(ctx, q)
 	}
-	hits, e := s.backend.SearchContext(ctx, q)
 	if e != nil {
 		return nil, rpcError(e)
 	}
-	result := &pb.SearchResponse{}
-	for _, h := range hits {
-		result.Hits = append(result.Hits, &pb.Hit{Id: h.ID, Revision: h.Revision, Distance: h.Distance, Payload: h.Payload})
+	hitBacking := make([]pb.Hit, len(hits))
+	hitPtrs := make([]*pb.Hit, len(hits))
+	for i, h := range hits {
+		hitBacking[i] = pb.Hit{Id: h.ID, Revision: h.Revision, Distance: h.Distance, Payload: h.Payload}
+		hitPtrs[i] = &hitBacking[i]
 	}
-	return result, nil
+	return &pb.SearchResponse{Hits: hitPtrs}, nil
 }
 func (s *Server) Health(context.Context, *pb.Empty) (*pb.HealthResponse, error) {
 	return &pb.HealthResponse{Status: "ready", Namespace: s.namespace}, nil
@@ -310,6 +385,14 @@ func (s *Server) GetSearchRoutes(ctx context.Context, _ *pb.Empty) (*pb.ClusterS
 	return out, err
 }
 func (s *Server) Checkpoint(ctx context.Context, _ *pb.Empty) (*pb.Manifest, error) {
+	if tc, ok := tenantFromContext(ctx); ok {
+		cp, e := s.collections.Checkpoint(ctx, tc.tenantID, tc.collection)
+		if e != nil {
+			return nil, rpcError(e)
+		}
+		out := &pb.Manifest{}
+		return out, convert(cp.Manifest, out)
+	}
 	m, e := s.backend.Checkpoint(ctx)
 	if e != nil {
 		return nil, rpcError(e)

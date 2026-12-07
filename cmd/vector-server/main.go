@@ -198,8 +198,8 @@ func main() {
 		log.Fatal(mgrErr)
 	}
 	defer mgr.Close()
-	if err := mgr.Catalog().Load(ctx); err != nil {
-		log.Printf("catalog load skipped: %v", err)
+	if err := mgr.Load(ctx); err != nil {
+		log.Printf("multi-tenant recovery skipped: %v", err)
 	}
 	handler = newMultiTenantHandler(handler, mgr, token)
 	if cluster != nil {
@@ -220,7 +220,7 @@ func main() {
 			}
 			options = append(options, grpc.Creds(creds))
 		}
-		rpc := rpcserver.New(backend, token, env("NAMESPACE", "demo/default"), cluster == nil || cluster.HasRole(vector.RoleGateway), options...)
+		rpc := rpcserver.NewWithCollections(backend, mgr, token, env("NAMESPACE", "demo/default"), cluster == nil || cluster.HasRole(vector.RoleGateway), options...)
 		defer rpc.Stop()
 		go func() {
 			if err := rpc.Serve(listener); err != nil {

@@ -150,6 +150,84 @@ func (g *Graph) SearchFilteredWithDists(v []float32, k, ef int, allowBits []uint
 	}
 	return ids[:int(n)], dists[:int(n)], int(count), nil
 }
+
+// SearchFilteredInto writes matching labels and native float32 distances into
+// caller-provided buffers (length >= k) to avoid per-query heap allocations.
+func (g *Graph) SearchFilteredInto(v []float32, k, ef int, allowBits []uint64, idsBuf []uint64, distsBuf []float32) (int, int, error) {
+	if len(v) != g.dimension || k < 1 || k > 100000 || ef < 1 || ef > 100000 || len(idsBuf) < k || len(distsBuf) < k {
+		return 0, 0, errors.New("invalid search arguments")
+	}
+	var n C.int
+	var count C.uint64_t
+	var bitsPtr *C.uint64_t
+	var words C.uint64_t
+	var emptyWord C.uint64_t
+	if allowBits != nil {
+		if len(allowBits) == 0 {
+			bitsPtr = &emptyWord
+			words = 0
+		} else {
+			bitsPtr = (*C.uint64_t)(unsafe.Pointer(&allowBits[0]))
+			words = C.uint64_t(len(allowBits))
+		}
+	}
+	e := nativeError(C.ann_search_filtered_dists(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), C.int(k), C.int(ef), bitsPtr, words, (*C.uint64_t)(unsafe.Pointer(&idsBuf[0])), (*C.float)(unsafe.Pointer(&distsBuf[0])), &n, &count))
+	runtime.KeepAlive(g.h)
+	runtime.KeepAlive(allowBits)
+	runtime.KeepAlive(v)
+	runtime.KeepAlive(idsBuf)
+	runtime.KeepAlive(distsBuf)
+	if e != nil {
+		return 0, 0, e
+	}
+	return int(n), int(count), nil
+}
+
+// ExactSearchLabelsInto performs single-CGO SIMD-accelerated exact Top-K scoring
+// over an explicit list of candidate labels directly against C++ float32 vectors.
+func (g *Graph) ExactSearchLabelsInto(v []float32, labels []uint64, k int, idsBuf []uint64, distsBuf []float32) (int, int, error) {
+	if len(v) != g.dimension || k < 1 || k > 100000 || len(idsBuf) < k || len(distsBuf) < k {
+		return 0, 0, errors.New("invalid exact search arguments")
+	}
+	if len(labels) == 0 {
+		return 0, 0, nil
+	}
+	var n C.int
+	var count C.uint64_t
+	e := nativeError(C.ann_exact_search_labels(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), (*C.uint64_t)(unsafe.Pointer(&labels[0])), C.int(len(labels)), C.int(k), (*C.uint64_t)(unsafe.Pointer(&idsBuf[0])), (*C.float)(unsafe.Pointer(&distsBuf[0])), &n, &count))
+	runtime.KeepAlive(g.h)
+	runtime.KeepAlive(v)
+	runtime.KeepAlive(labels)
+	runtime.KeepAlive(idsBuf)
+	runtime.KeepAlive(distsBuf)
+	if e != nil {
+		return 0, 0, e
+	}
+	return int(n), int(count), nil
+}
+
+// ExactSearchBitsetInto performs single-CGO SIMD-accelerated exact Top-K scoring
+// over every set bit in allowBits directly against C++ float32 vectors.
+func (g *Graph) ExactSearchBitsetInto(v []float32, allowBits []uint64, k int, idsBuf []uint64, distsBuf []float32) (int, int, error) {
+	if len(v) != g.dimension || k < 1 || k > 100000 || len(idsBuf) < k || len(distsBuf) < k {
+		return 0, 0, errors.New("invalid exact bitset search arguments")
+	}
+	if len(allowBits) == 0 {
+		return 0, 0, nil
+	}
+	var n C.int
+	var count C.uint64_t
+	e := nativeError(C.ann_exact_search_bitset(g.h.p, (*C.float)(unsafe.Pointer(&v[0])), (*C.uint64_t)(unsafe.Pointer(&allowBits[0])), C.uint64_t(len(allowBits)), C.int(k), (*C.uint64_t)(unsafe.Pointer(&idsBuf[0])), (*C.float)(unsafe.Pointer(&distsBuf[0])), &n, &count))
+	runtime.KeepAlive(g.h)
+	runtime.KeepAlive(v)
+	runtime.KeepAlive(allowBits)
+	runtime.KeepAlive(idsBuf)
+	runtime.KeepAlive(distsBuf)
+	if e != nil {
+		return 0, 0, e
+	}
+	return int(n), int(count), nil
+}
 func (g *Graph) Export() ([]byte, error) {
 	f, e := os.CreateTemp("", "vector-hnsw-*.bin")
 	if e != nil {

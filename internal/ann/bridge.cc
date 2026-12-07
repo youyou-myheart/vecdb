@@ -79,6 +79,92 @@ char* ann_add(void* p,uint64_t id,const float* v){try{auto& x=*static_cast<Index
 char* ann_search(void* p,const float* v,int k,int ef,uint64_t* ids,int* count,uint64_t* computations){return ann_search_filtered_dists(p,v,k,ef,nullptr,0,ids,nullptr,count,computations);}
 char* ann_search_filtered(void* p,const float* v,int k,int ef,const uint64_t* allow_bits,uint64_t word_count,uint64_t* ids,int* count,uint64_t* computations){return ann_search_filtered_dists(p,v,k,ef,allow_bits,word_count,ids,nullptr,count,computations);}
 char* ann_search_filtered_dists(void* p,const float* v,int k,int ef,const uint64_t* allow_bits,uint64_t word_count,uint64_t* ids,float* dists,int* count,uint64_t* computations){try{auto& x=*static_cast<Index*>(p);std::shared_lock<std::shared_timed_mutex> lock(x.mu);size_t work=0;hnswlib::BaseFilterFunctor* filter=nullptr;BitsetFilter bf(allow_bits,word_count);if(allow_bits!=nullptr){filter=&bf;}auto hits=x.graph->searchKnnQuery(v,k,filter,std::max(k,ef),&work);*count=hits.size();int j=0;while(!hits.empty()){if(dists!=nullptr){dists[j]=hits.top().first;}ids[j]=hits.top().second;j++;hits.pop();}*computations=work;return nullptr;}catch(const std::exception& e){return fail(e);}}
+static inline bool resolve_internal_id(const hnswlib::HierarchicalNSW<float>& g, uint64_t lbl, hnswlib::tableint& out_id) {
+ if (lbl > 0 && lbl <= g.cur_element_count) {
+  hnswlib::tableint guess = static_cast<hnswlib::tableint>(lbl - 1);
+  if (g.getExternalLabel(guess) == static_cast<hnswlib::labeltype>(lbl)) {
+   out_id = guess;
+   return true;
+  }
+ }
+ auto it = g.label_lookup_.find(static_cast<hnswlib::labeltype>(lbl));
+ if (it == g.label_lookup_.end()) return false;
+ out_id = it->second;
+ return true;
+}
+char* ann_exact_search_labels(void* p,const float* v,const uint64_t* labels,int label_count,int k,uint64_t* out_ids,float* out_dists,int* out_count,uint64_t* computations){
+ try{
+  auto& x = *static_cast<Index*>(p);
+  std::shared_lock<std::shared_timed_mutex> lock(x.mu);
+  auto& g = *x.graph;
+  auto dist_fn = g.fstdistfunc_;
+  void* dist_param = g.dist_func_param_;
+  using Pair = std::pair<float, uint64_t>;
+  std::priority_queue<Pair> heap;
+  uint64_t work = 0;
+  for (int i = 0; i < label_count; i++) {
+   uint64_t lbl = labels[i];
+   hnswlib::tableint iid = 0;
+   if (!resolve_internal_id(g, lbl, iid)) continue;
+   float d = dist_fn(v, g.getDataByInternalId(iid), dist_param);
+   work++;
+   if (static_cast<int>(heap.size()) < k) {
+    heap.emplace(d, lbl);
+   } else if (d < heap.top().first || (d == heap.top().first && lbl < heap.top().second)) {
+    heap.pop();
+    heap.emplace(d, lbl);
+   }
+  }
+  int n = static_cast<int>(heap.size());
+  *out_count = n;
+  for (int j = n - 1; j >= 0; j--) {
+   out_dists[j] = heap.top().first;
+   out_ids[j] = heap.top().second;
+   heap.pop();
+  }
+  *computations = work;
+  return nullptr;
+ } catch(const std::exception& e) { return fail(e); }
+}
+char* ann_exact_search_bitset(void* p,const float* v,const uint64_t* allow_bits,uint64_t word_count,int k,uint64_t* out_ids,float* out_dists,int* out_count,uint64_t* computations){
+ try{
+  auto& x = *static_cast<Index*>(p);
+  std::shared_lock<std::shared_timed_mutex> lock(x.mu);
+  auto& g = *x.graph;
+  auto dist_fn = g.fstdistfunc_;
+  void* dist_param = g.dist_func_param_;
+  using Pair = std::pair<float, uint64_t>;
+  std::priority_queue<Pair> heap;
+  uint64_t work = 0;
+  for (uint64_t wi = 0; wi < word_count; wi++) {
+   uint64_t w = allow_bits[wi];
+   while (w != 0) {
+    uint64_t bit = static_cast<uint64_t>(__builtin_ctzll(w));
+    w &= w - 1;
+    uint64_t lbl = (wi << 6) | bit;
+    hnswlib::tableint iid = 0;
+    if (!resolve_internal_id(g, lbl, iid)) continue;
+    float d = dist_fn(v, g.getDataByInternalId(iid), dist_param);
+    work++;
+    if (static_cast<int>(heap.size()) < k) {
+     heap.emplace(d, lbl);
+    } else if (d < heap.top().first || (d == heap.top().first && lbl < heap.top().second)) {
+     heap.pop();
+     heap.emplace(d, lbl);
+    }
+   }
+  }
+  int n = static_cast<int>(heap.size());
+  *out_count = n;
+  for (int j = n - 1; j >= 0; j--) {
+   out_dists[j] = heap.top().first;
+   out_ids[j] = heap.top().second;
+   heap.pop();
+  }
+  *computations = work;
+  return nullptr;
+ } catch(const std::exception& e) { return fail(e); }
+}
 char* ann_save(void* p,const char* path){try{auto& x=*static_cast<Index*>(p);std::unique_lock<std::shared_timed_mutex> lock(x.mu);x.graph->saveIndex(path);return nullptr;}catch(const std::exception& e){return fail(e);}}
 char* ann_load(void* p,const char* path){try{auto& x=*static_cast<Index*>(p);std::unique_lock<std::shared_timed_mutex> lock(x.mu);if(x.read_only)throw std::runtime_error("read-only mmap graph");x.graph.reset(new hnswlib::HierarchicalNSW<float>(x.space.get(),path));return nullptr;}catch(const std::exception& e){return fail(e);}}
 }

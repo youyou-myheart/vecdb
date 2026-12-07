@@ -348,10 +348,52 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 	if allowed != nil {
 		matching = len(allowed)
 	}
-	query := graphFloat32Vector(i.config.Metric, q.Vector)
+	query, releaseQuery := acquireQueryFloat32(i.config.Metric, q)
+	defer releaseQuery()
+	qVec := q.Vector
+	if i.config.Quantization != QuantF32 && i.config.Quantization != QuantSQ8 && len(qVec) == 0 && len(q.VectorF32) > 0 {
+		qVec = make([]float64, len(q.VectorF32))
+		for j, x := range q.VectorF32 {
+			qVec[j] = float64(x)
+		}
+	}
 	exact := func() []Hit {
 		if !returnExactHits {
 			return nil
+		}
+		if matching == 0 {
+			return []Hit{}
+		}
+		if i.config.Quantization == QuantF32 {
+			needK := min(q.K, matching)
+			idsBuf, distsBuf, releaseScratch := acquireSearchScratch(needK)
+			defer releaseScratch()
+			var n, comps int
+			var err error
+			if allowed != nil {
+				var stackLbls [64]uint64
+				lbls := stackLbls[:0]
+				if len(allowed) > len(stackLbls) {
+					lbls = make([]uint64, 0, len(allowed))
+				}
+				for id := range allowed {
+					if lbl, ok := i.recordLabel[id]; ok {
+						lbls = append(lbls, lbl)
+					}
+				}
+				n, comps, err = i.graph.ExactSearchLabelsInto(query, lbls, needK, idsBuf, distsBuf)
+			} else if len(i.liveBits) > 0 {
+				n, comps, err = i.graph.ExactSearchBitsetInto(query, i.liveBits, needK, idsBuf, distsBuf)
+			}
+			if err == nil {
+				stats.DistanceComputations += comps
+				best := make(topK, 0, n)
+				for idx := 0; idx < n; idx++ {
+					meta := i.nodes[idsBuf[idx]]
+					best.offer(candidate{meta.ID, meta.Revision, float64(distsBuf[idx])}, q.K)
+				}
+				return materialize(best, i.records)
+			}
 		}
 		best := make(topK, 0, q.K)
 		score := func(r Record) {
@@ -359,7 +401,7 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 				return
 			}
 			stats.DistanceComputations++
-			best.offer(candidate{r.ID, r.Revision, i.scoreLocked(q.Vector, query, r, 0)}, q.K)
+			best.offer(candidate{r.ID, r.Revision, i.scoreLocked(qVec, query, r, 0)}, q.K)
 		}
 		if allowed != nil {
 			for id := range allowed {
@@ -383,7 +425,8 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 	}
 	var allowBits []uint64
 	if allowed != nil {
-		filterBits := make([]uint64, len(i.liveBits))
+		filterBits, releaseBits := acquireBitsetScratch(len(i.liveBits))
+		defer releaseBits()
 		for id := range allowed {
 			if label, ok := i.recordLabel[id]; ok {
 				filterBits[label>>6] |= 1 << (label & 63)
@@ -421,14 +464,17 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 	}
 	need := min(q.K, matching)
 	for {
-		candidates, dists, computations, err := i.graph.SearchFilteredWithDists(query, budget, searchEF, allowBits)
+		idsBuf, distsBuf, releaseScratch := acquireSearchScratch(budget)
+		n, computations, err := i.graph.SearchFilteredInto(query, budget, searchEF, allowBits, idsBuf, distsBuf)
 		if err != nil {
+			releaseScratch()
 			return nil, stats, err
 		}
 		stats.DistanceComputations += computations
-		stats.Candidates += len(candidates)
+		stats.Candidates += n
 		best := make(topK, 0, q.K)
-		for idx, node := range candidates {
+		for idx := 0; idx < n; idx++ {
+			node := idsBuf[idx]
 			meta := i.nodes[node]
 			r := i.records[meta.ID]
 			if r.Deleted || r.Revision != meta.Revision {
@@ -441,13 +487,14 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 			}
 			var dist float64
 			if i.config.Quantization == QuantF32 {
-				dist = float64(dists[idx])
+				dist = float64(distsBuf[idx])
 			} else {
 				stats.DistanceComputations++
-				dist = i.scoreLocked(q.Vector, query, r, node)
+				dist = i.scoreLocked(qVec, query, r, node)
 			}
 			best.offer(candidate{r.ID, r.Revision, dist}, q.K)
 		}
+		releaseScratch()
 		if len(best) >= need {
 			return materialize(best, i.records), stats, nil
 		}

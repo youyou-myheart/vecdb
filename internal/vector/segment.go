@@ -4,6 +4,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"math/bits"
 	"os"
 	"sync"
 	"syscall"
@@ -28,7 +29,7 @@ type SealedSegment struct {
 	revs     []uint64
 	payloads []map[string]string
 	idLabel  map[string]uint64
-	postings payloadIndex
+	postings bitsetPayloadIndex
 	liveBits []uint64
 	live     int
 }
@@ -96,12 +97,13 @@ func OpenSealedSegment(path string, cfg IndexConfig) (*SealedSegment, error) {
 		}
 	}()
 
-	ids, revs, payloads, idLabel, postings, err := decodeSegmentMeta(mapped[hdr.MetaOffset:hdr.MetaOffset+hdr.MetaLength], count)
+	wordCount := (count >> 6) + 2
+	ids, revs, payloads, idLabel, postings, err := decodeSegmentMeta(mapped[hdr.MetaOffset:hdr.MetaOffset+hdr.MetaLength], count, wordCount)
 	if err != nil {
 		return nil, err
 	}
 
-	liveBits := make([]uint64, (count>>6)+2)
+	liveBits := make([]uint64, wordCount)
 	for i := 1; i <= count; i++ {
 		liveBits[uint64(i)>>6] |= 1 << (uint64(i) & 63)
 	}
@@ -130,20 +132,20 @@ func OpenSealedSegment(path string, cfg IndexConfig) (*SealedSegment, error) {
 	}, nil
 }
 
-func decodeSegmentMeta(buf []byte, expected int) ([]string, []uint64, []map[string]string, map[string]uint64, payloadIndex, error) {
+func decodeSegmentMeta(buf []byte, expected, wordCount int) ([]string, []uint64, []map[string]string, map[string]uint64, bitsetPayloadIndex, error) {
 	if len(buf) < 8 {
-		return nil, nil, nil, nil, nil, errors.New("truncated segment metadata")
+		return nil, nil, nil, nil, bitsetPayloadIndex{}, errors.New("truncated segment metadata")
 	}
 	count := int(binary.LittleEndian.Uint32(buf[0:4]))
 	if count != expected {
-		return nil, nil, nil, nil, nil, errors.New("segment metadata record count mismatch")
+		return nil, nil, nil, nil, bitsetPayloadIndex{}, errors.New("segment metadata record count mismatch")
 	}
 	pos := 8
 	ids := make([]string, count)
 	revs := make([]uint64, count)
 	payloads := make([]map[string]string, count)
 	idLabel := make(map[string]uint64, count)
-	postings := payloadIndex{}
+	postings := newBitsetPayloadIndex(wordCount)
 
 	readU32 := func() (uint32, error) {
 		if pos+4 > len(buf) {
@@ -168,23 +170,23 @@ func decodeSegmentMeta(buf []byte, expected int) ([]string, []uint64, []map[stri
 
 	for i := 0; i < count; i++ {
 		if pos+8 > len(buf) {
-			return nil, nil, nil, nil, nil, errors.New("truncated segment revision")
+			return nil, nil, nil, nil, bitsetPayloadIndex{}, errors.New("truncated segment revision")
 		}
 		rev := binary.LittleEndian.Uint64(buf[pos : pos+8])
 		pos += 8
 		id, err := readStr()
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, bitsetPayloadIndex{}, err
 		}
 		if id == "" || rev == 0 {
-			return nil, nil, nil, nil, nil, errors.New("invalid segment record identity")
+			return nil, nil, nil, nil, bitsetPayloadIndex{}, errors.New("invalid segment record identity")
 		}
 		if _, dup := idLabel[id]; dup {
-			return nil, nil, nil, nil, nil, errors.New("duplicate record id in segment")
+			return nil, nil, nil, nil, bitsetPayloadIndex{}, errors.New("duplicate record id in segment")
 		}
 		pCount, err := readU32()
 		if err != nil {
-			return nil, nil, nil, nil, nil, err
+			return nil, nil, nil, nil, bitsetPayloadIndex{}, err
 		}
 		var pl map[string]string
 		if pCount > 0 {
@@ -192,25 +194,26 @@ func decodeSegmentMeta(buf []byte, expected int) ([]string, []uint64, []map[stri
 			for j := uint32(0); j < pCount; j++ {
 				k, err := readStr()
 				if err != nil {
-					return nil, nil, nil, nil, nil, err
+					return nil, nil, nil, nil, bitsetPayloadIndex{}, err
 				}
 				v, err := readStr()
 				if err != nil {
-					return nil, nil, nil, nil, nil, err
+					return nil, nil, nil, nil, bitsetPayloadIndex{}, err
 				}
 				pl[k] = v
 			}
 		}
+		lbl := uint64(i + 1)
 		ids[i] = id
 		revs[i] = rev
 		payloads[i] = pl
-		idLabel[id] = uint64(i + 1)
+		idLabel[id] = lbl
 		if pl != nil {
-			postings.add(Record{ID: id, Revision: rev, Payload: pl})
+			postings.add(lbl, pl)
 		}
 	}
 	if pos != len(buf) {
-		return nil, nil, nil, nil, nil, errors.New("trailing bytes in segment metadata")
+		return nil, nil, nil, nil, bitsetPayloadIndex{}, errors.New("trailing bytes in segment metadata")
 	}
 	return ids, revs, payloads, idLabel, postings, nil
 }
@@ -242,7 +245,7 @@ func (s *SealedSegment) MaskLabel(label uint64) bool {
 	s.live--
 	idx := int(label - 1)
 	if s.payloads[idx] != nil {
-		s.postings.remove(Record{ID: s.ids[idx], Revision: s.revs[idx], Payload: s.payloads[idx]})
+		s.postings.remove(label, s.payloads[idx])
 	}
 	return true
 }
@@ -366,7 +369,9 @@ func (s *SealedSegment) scoreLocked(qVec []float64, qF32 []float32, label uint64
 }
 
 // Search executes exact or inline-filtered HNSW search directly against the
-// zero-copy mmap segment, respecting both payload filters and masked liveBits.
+// zero-copy mmap segment, respecting both pre-built bitset payload filters and
+// masked liveBits. Uses single-CGO SIMD batch exact scoring for QuantF32 and
+// pooled scratch buffers to eliminate hot-path allocations.
 func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats, error) {
 	stats := QueryStats{}
 	s.mu.RLock()
@@ -376,21 +381,35 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 	}
 	if s.live == 0 {
 		stats.Plan = "exact"
-		return nil, stats, nil
+		return []Hit{}, stats, nil
 	}
-	allowed := s.postings.selectIDs(q.Filter)
+
+	var stackLabels [densePostingThreshold]uint64
+	sel := s.postings.selectFilter(q.Filter, &stackLabels)
+	defer sel.release()
+
 	matching := s.live
-	if allowed != nil {
-		matching = len(allowed)
+	if sel.active {
+		matching = sel.count
 	}
 	if matching == 0 {
 		stats.Plan = "exact"
-		return nil, stats, nil
+		return []Hit{}, stats, nil
 	}
-	query := graphFloat32Vector(s.header.Metric, q.Vector)
+
+	query, releaseQuery := acquireQueryFloat32(s.header.Metric, q)
+	defer releaseQuery()
+
+	qVec := q.Vector
+	if s.header.Quantization == QuantF64 && len(qVec) == 0 && len(q.VectorF32) > 0 {
+		qVec = make([]float64, len(q.VectorF32))
+		for i, x := range q.VectorF32 {
+			qVec[i] = float64(x)
+		}
+	}
+
 	materializeHits := func(best topK) []Hit {
 		out := make([]Hit, len(best))
-		// Sort ascending by better().
 		for a := 0; a < len(best); a++ {
 			for b := a + 1; b < len(best); b++ {
 				if better(best[b], best[a]) {
@@ -404,16 +423,69 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 		}
 		return out
 	}
-	exact := func() []Hit {
-		best := make(topK, 0, q.K)
-		if allowed != nil {
-			for id := range allowed {
-				lbl := s.idLabel[id]
-				if !s.isLiveLabelLocked(lbl) {
-					continue
+
+	materializeNative := func(ids []uint64, dists []float32) []Hit {
+		out := make([]Hit, len(ids))
+		for j, lbl := range ids {
+			idx := lbl - 1
+			out[j] = Hit{
+				ID:       s.ids[idx],
+				Revision: s.revs[idx],
+				Distance: float64(dists[j]),
+				Payload:  clonePayload(s.payloads[idx]),
+			}
+		}
+		return out
+	}
+
+	exact := func() ([]Hit, error) {
+		if s.header.Quantization == QuantF32 {
+			needK := min(q.K, matching)
+			idsBuf, distsBuf, releaseScratch := acquireSearchScratch(needK)
+			defer releaseScratch()
+			var n, comps int
+			var err error
+			if sel.active {
+				if sel.bits != nil {
+					n, comps, err = s.graph.ExactSearchBitsetInto(query, sel.bits, needK, idsBuf, distsBuf)
+				} else {
+					n, comps, err = s.graph.ExactSearchLabelsInto(query, sel.labels, needK, idsBuf, distsBuf)
 				}
-				stats.DistanceComputations++
-				best.offer(candidate{id: id, revision: s.revs[lbl-1], distance: s.scoreLocked(q.Vector, query, lbl)}, q.K)
+			} else {
+				n, comps, err = s.graph.ExactSearchBitsetInto(query, s.liveBits, needK, idsBuf, distsBuf)
+			}
+			if err != nil {
+				return nil, err
+			}
+			stats.DistanceComputations += comps
+			return materializeNative(idsBuf[:n], distsBuf[:n]), nil
+		}
+
+		best := make(topK, 0, q.K)
+		if sel.active {
+			if sel.bits != nil {
+				for wi, w := range sel.bits {
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						lbl := uint64(wi<<6 | bit)
+						if !s.isLiveLabelLocked(lbl) {
+							continue
+						}
+						stats.DistanceComputations++
+						idx := lbl - 1
+						best.offer(candidate{id: s.ids[idx], revision: s.revs[idx], distance: s.scoreLocked(qVec, query, lbl)}, q.K)
+					}
+				}
+			} else {
+				for _, lbl := range sel.labels {
+					if !s.isLiveLabelLocked(lbl) {
+						continue
+					}
+					stats.DistanceComputations++
+					idx := lbl - 1
+					best.offer(candidate{id: s.ids[idx], revision: s.revs[idx], distance: s.scoreLocked(qVec, query, lbl)}, q.K)
+				}
 			}
 		} else {
 			for i := 0; i < len(s.ids); i++ {
@@ -422,14 +494,16 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 					continue
 				}
 				stats.DistanceComputations++
-				best.offer(candidate{id: s.ids[i], revision: s.revs[i], distance: s.scoreLocked(q.Vector, query, lbl)}, q.K)
+				best.offer(candidate{id: s.ids[i], revision: s.revs[i], distance: s.scoreLocked(qVec, query, lbl)}, q.K)
 			}
 		}
-		return materializeHits(best)
+		return materializeHits(best), nil
 	}
+
 	if q.Exact || matching <= exactThreshold || matching <= q.K {
 		stats.Plan = "exact"
-		return exact(), stats, nil
+		hits, err := exact()
+		return hits, stats, err
 	}
 
 	stats.Plan = "hnsw"
@@ -441,14 +515,10 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 		ef = q.EFSearch
 	}
 	var allowBits []uint64
-	if allowed != nil {
-		filterBits := make([]uint64, len(s.liveBits))
-		for id := range allowed {
-			if lbl, ok := s.idLabel[id]; ok && s.isLiveLabelLocked(lbl) {
-				filterBits[lbl>>6] |= 1 << (lbl & 63)
-			}
-		}
-		allowBits = filterBits
+	if sel.active {
+		var releaseBits func()
+		allowBits, releaseBits = sel.toBitset(len(s.liveBits))
+		defer releaseBits()
 	} else if s.live < len(s.ids) {
 		allowBits = s.liveBits
 	}
@@ -457,7 +527,7 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 		maxReachable := max(q.K, matching-1)
 		if q.EFSearch != 0 {
 			searchEF = min(ef, maxReachable)
-		} else if allowed != nil {
+		} else if sel.active {
 			searchEF = min(ef, min(maxReachable, max(q.K*4, matching/4)))
 		} else {
 			searchEF = min(ef, maxReachable)
@@ -470,8 +540,6 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 	limit := min(maxCand, len(s.ids))
 	budget := min(limit, max(q.K*4, searchEF))
 	if s.header.Quantization == QuantF32 {
-		// Native C++ HNSW already computes exact float32 distances; avoid
-		// per-candidate CGO vector fetches and rescore allocations.
 		budget = min(limit, q.K)
 	}
 	if allowBits != nil {
@@ -482,32 +550,34 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 	}
 	need := min(q.K, matching)
 	for {
-		candidates, dists, computations, err := s.graph.SearchFilteredWithDists(query, budget, searchEF, allowBits)
+		idsBuf, distsBuf, releaseScratch := acquireSearchScratch(budget)
+		n, computations, err := s.graph.SearchFilteredInto(query, budget, searchEF, allowBits, idsBuf, distsBuf)
 		if err != nil {
+			releaseScratch()
 			return nil, stats, err
 		}
 		stats.DistanceComputations += computations
-		stats.Candidates += len(candidates)
+		stats.Candidates += n
 		best := make(topK, 0, q.K)
-		for idx, lbl := range candidates {
+		for idx := 0; idx < n; idx++ {
+			lbl := idsBuf[idx]
 			if !s.isLiveLabelLocked(lbl) {
 				continue
 			}
-			id := s.ids[lbl-1]
-			if allowed != nil {
-				if _, ok := allowed[id]; !ok {
-					continue
-				}
+			if sel.active && !sel.matchesLabel(lbl) {
+				continue
 			}
+			id := s.ids[lbl-1]
 			var dist float64
 			if s.header.Quantization == QuantF32 {
-				dist = float64(dists[idx])
+				dist = float64(distsBuf[idx])
 			} else {
 				stats.DistanceComputations++
-				dist = s.scoreLocked(q.Vector, query, lbl)
+				dist = s.scoreLocked(qVec, query, lbl)
 			}
 			best.offer(candidate{id: id, revision: s.revs[lbl-1], distance: dist}, q.K)
 		}
+		releaseScratch()
 		if len(best) >= need {
 			return materializeHits(best), stats, nil
 		}
@@ -518,7 +588,8 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 		if budget >= maxBudget {
 			stats.Plan = "exact-fallback"
 			stats.Fallback = true
-			return exact(), stats, nil
+			hits, err := exact()
+			return hits, stats, err
 		}
 		budget = min(maxBudget, budget*2)
 	}

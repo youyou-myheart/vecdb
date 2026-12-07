@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sort"
 	"sync"
 )
 
@@ -14,6 +15,7 @@ type collectionRuntime struct {
 	index      *DynamicShardedIndex
 	records    map[string]Record
 	receipts   map[string]receipt
+	walLSN     uint64
 	estBytes   int64
 	liveCount  int64
 	bytesPerEl int64
@@ -37,6 +39,7 @@ func estimateBytesPerRecord(dim int, quant string) int64 {
 type CollectionManager struct {
 	mu        sync.RWMutex
 	closed    bool
+	repo      *Repository
 	catalog   *Catalog
 	limiter   *TenantLimiter
 	cache     *SegmentCache
@@ -56,6 +59,7 @@ func NewCollectionManager(repo *Repository, objects *Objects, cache *SegmentCach
 		ownsCache = true
 	}
 	return &CollectionManager{
+		repo:      repo,
 		catalog:   NewCatalog(repo),
 		limiter:   NewTenantLimiter(),
 		cache:     cache,
@@ -143,6 +147,11 @@ func (m *CollectionManager) CreateCollection(ctx context.Context, tenantID strin
 		_, _ = m.catalog.DropCollection(ctx, tenantID, col.Name)
 		return Collection{}, err
 	}
+	if err := m.persistRouting(ctx, col, routing); err != nil {
+		_ = idx.Close()
+		_, _ = m.catalog.DropCollection(ctx, tenantID, col.Name)
+		return Collection{}, err
+	}
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
@@ -172,6 +181,7 @@ func (m *CollectionManager) DropCollection(ctx context.Context, tenantID, name s
 	if rt != nil {
 		_ = rt.index.Close()
 	}
+	m.cleanupCollectionKV(ctx, col)
 	return col, nil
 }
 
@@ -262,10 +272,18 @@ func (m *CollectionManager) Mutate(ctx context.Context, tenantID, collectionName
 	if !del {
 		rec.Vector = append([]float64(nil), mut.Vector...)
 	}
+	nextLSN := rt.walLSN + 1
+	if m.repo != nil {
+		if err := m.persistMutationWAL(ctx, rt.meta, nextLSN, rec, mut.RequestID, digest); err != nil {
+			rt.mu.Unlock()
+			return Record{}, err
+		}
+	}
 	if err := rt.index.Apply([]Record{rec}); err != nil {
 		rt.mu.Unlock()
 		return Record{}, err
 	}
+	rt.walLSN = nextLSN
 	wasLive := old.Revision > 0 && !old.Deleted
 	if wasLive && del {
 		rt.liveCount--
@@ -278,6 +296,60 @@ func (m *CollectionManager) Mutate(ctx context.Context, tenantID, collectionName
 	rt.receipts[mut.RequestID] = receipt{Digest: digest, Record: cloneRecord(rec)}
 	rt.mu.Unlock()
 	return rec, nil
+}
+
+func (m *CollectionManager) Dimension(tenantID, collectionName string) (int, error) {
+	rt, err := m.runtimeFor(tenantID, collectionName)
+	if err != nil {
+		return 0, err
+	}
+	return rt.meta.Dimension, nil
+}
+
+func (m *CollectionManager) List(tenantID, collectionName string, opts ListOptions) (RecordPage, error) {
+	rt, err := m.runtimeFor(tenantID, collectionName)
+	if err != nil {
+		return RecordPage{}, err
+	}
+	release, err := m.limiter.AcquireRead(tenantID)
+	if err != nil {
+		return RecordPage{}, err
+	}
+	defer release()
+
+	limit := opts.Limit
+	if limit <= 0 {
+		limit = 100
+	}
+	if limit > 1000 {
+		return RecordPage{}, ErrInvalidList
+	}
+	rt.mu.Lock()
+	ids := make([]string, 0, len(rt.records))
+	for id, r := range rt.records {
+		if !opts.IncludeDeleted && r.Deleted {
+			continue
+		}
+		if opts.Cursor != "" && id <= opts.Cursor {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	page := RecordPage{}
+	more := len(ids) > limit
+	if more {
+		ids = ids[:limit]
+	}
+	page.Records = make([]Record, 0, len(ids))
+	for _, id := range ids {
+		page.Records = append(page.Records, cloneRecord(rt.records[id]))
+	}
+	if more && len(ids) > 0 {
+		page.NextCursor = ids[len(ids)-1]
+	}
+	rt.mu.Unlock()
+	return page, nil
 }
 
 func (m *CollectionManager) Get(tenantID, collectionName, id string) (Record, error) {
@@ -321,7 +393,12 @@ func (m *CollectionManager) SplitShard(ctx context.Context, tenantID, collection
 	if err != nil {
 		return TopologyTask{}, err
 	}
-	return rt.index.SplitShard(ctx, shardID)
+	task, err := rt.index.SplitShard(ctx, shardID)
+	if err != nil {
+		return TopologyTask{}, err
+	}
+	_ = m.persistRouting(ctx, rt.meta, rt.index.Routing())
+	return task, nil
 }
 
 func (m *CollectionManager) MergeShards(ctx context.Context, tenantID, collectionName string, shardA, shardB IndexPartitionID) (TopologyTask, error) {
@@ -347,7 +424,12 @@ func (m *CollectionManager) MergeShards(ctx context.Context, tenantID, collectio
 		merged[i] = (wA*sA.Centroid[i] + wB*sB.Centroid[i]) * inv
 	}
 	merged = normalizeCentroid(routing.Metric, merged)
-	return rt.index.MergeShards(ctx, shardA, shardB, merged)
+	task, err := rt.index.MergeShards(ctx, shardA, shardB, merged)
+	if err != nil {
+		return TopologyTask{}, err
+	}
+	_ = m.persistRouting(ctx, rt.meta, rt.index.Routing())
+	return task, nil
 }
 
 func (m *CollectionManager) AutoRebalance(ctx context.Context, tenantID, collectionName string) (*TopologyTask, error) {
@@ -355,7 +437,14 @@ func (m *CollectionManager) AutoRebalance(ctx context.Context, tenantID, collect
 	if err != nil {
 		return nil, err
 	}
-	return rt.index.AutoRebalanceTopology(ctx)
+	task, err := rt.index.AutoRebalanceTopology(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if task != nil {
+		_ = m.persistRouting(ctx, rt.meta, rt.index.Routing())
+	}
+	return task, nil
 }
 
 type CollectionStats struct {

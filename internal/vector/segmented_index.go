@@ -454,6 +454,32 @@ func (si *SegmentedIndex) SearchWithStats(q Search) ([]Hit, QueryStats, error) {
 	subQ := q
 	subQ.MinVisible = nil
 
+	growingLive := 0
+	if si.growing != nil {
+		growingLive = si.growing.Stats().Live
+	}
+	freezingLive := 0
+	if si.freezing != nil {
+		freezingLive = si.freezing.Stats().Live
+	}
+
+	// Single-segment fast paths: skip task closures, payloadByID map, and
+	// redundant topK re-merge when only one segment holds live vectors.
+	if freezingLive == 0 {
+		if len(si.sealed) == 0 {
+			if growingLive == 0 {
+				return []Hit{}, QueryStats{Plan: "exact"}, nil
+			}
+			return si.growing.SearchWithStats(subQ)
+		}
+		if growingLive == 0 && len(si.sealed) == 1 {
+			if si.sealed[0].seg.LiveNodes() == 0 {
+				return []Hit{}, QueryStats{Plan: "exact"}, nil
+			}
+			return si.sealed[0].seg.Search(subQ, si.exactThreshold)
+		}
+	}
+
 	var total QueryStats
 	merged := make(topK, 0, q.K)
 	payloadByID := make(map[string]map[string]string, q.K*2)
@@ -486,11 +512,11 @@ func (si *SegmentedIndex) SearchWithStats(q Search) ([]Hit, QueryStats, error) {
 	}
 	type segTask func() ([]Hit, QueryStats, error)
 	tasks := make([]segTask, 0, len(si.sealed)+2)
-	if si.growing != nil && si.growing.Stats().Live > 0 {
+	if growingLive > 0 {
 		g := si.growing
 		tasks = append(tasks, func() ([]Hit, QueryStats, error) { return g.SearchWithStats(subQ) })
 	}
-	if si.freezing != nil && si.freezing.Stats().Live > 0 {
+	if freezingLive > 0 {
 		f := si.freezing
 		tasks = append(tasks, func() ([]Hit, QueryStats, error) { return f.SearchWithStats(subQ) })
 	}

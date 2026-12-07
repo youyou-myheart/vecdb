@@ -65,6 +65,69 @@ func metricDistance(metric string, a, b []float64) float64 {
 	}
 }
 
+var float32BufPool = sync.Pool{
+	New: func() any {
+		b := make([]float32, 0, 128)
+		return &b
+	},
+}
+
+func acquireQueryFloat32(metric string, q Search) ([]float32, func()) {
+	if len(q.VectorF32) > 0 {
+		if metric != MetricCosine {
+			return q.VectorF32, func() {}
+		}
+		bp := float32BufPool.Get().(*[]float32)
+		buf := *bp
+		if cap(buf) < len(q.VectorF32) {
+			buf = make([]float32, len(q.VectorF32))
+		} else {
+			buf = buf[:len(q.VectorF32)]
+		}
+		var norm float64
+		for _, x := range q.VectorF32 {
+			fx := float64(x)
+			norm += fx * fx
+		}
+		if norm > 0 {
+			inv := float32(1.0 / math.Sqrt(norm))
+			for j, x := range q.VectorF32 {
+				buf[j] = x * inv
+			}
+		} else {
+			copy(buf, q.VectorF32)
+		}
+		*bp = buf
+		return buf, func() { float32BufPool.Put(bp) }
+	}
+	bp := float32BufPool.Get().(*[]float32)
+	buf := *bp
+	if cap(buf) < len(q.Vector) {
+		buf = make([]float32, len(q.Vector))
+	} else {
+		buf = buf[:len(q.Vector)]
+	}
+	if metric == MetricCosine {
+		var norm float64
+		for _, x := range q.Vector {
+			norm += x * x
+		}
+		if norm > 0 {
+			inv := 1.0 / math.Sqrt(norm)
+			for j, x := range q.Vector {
+				buf[j] = float32(x * inv)
+			}
+			*bp = buf
+			return buf, func() { float32BufPool.Put(bp) }
+		}
+	}
+	for j, x := range q.Vector {
+		buf[j] = float32(x)
+	}
+	*bp = buf
+	return buf, func() { float32BufPool.Put(bp) }
+}
+
 func graphFloat32Vector(metric string, v []float64) []float32 {
 	out := make([]float32, len(v))
 	if metric == MetricCosine {
@@ -98,6 +161,19 @@ func ValidateVector(v []float64, dimension int) error {
 	return nil
 }
 
+func ValidateVectorF32(v []float32, dimension int) error {
+	if len(v) != dimension {
+		return errors.New("vector dimension mismatch")
+	}
+	for _, x := range v {
+		fx := float64(x)
+		if math.IsNaN(fx) || math.IsInf(fx, 0) || math.Abs(fx) > 1e15 {
+			return errors.New("vector values must be finite and within +/-1e15")
+		}
+	}
+	return nil
+}
+
 type Token struct {
 	ID       string `json:"id"`
 	Revision uint64 `json:"revision"`
@@ -108,7 +184,8 @@ type Search struct {
 	IndexPartitions []IndexPartitionID `json:"index_partitions,omitempty"`
 	Exact           bool               `json:"exact,omitempty"`
 	EFSearch        int                `json:"ef_search,omitempty"`
-	Vector          []float64          `json:"vector"`
+	Vector          []float64          `json:"vector,omitempty"`
+	VectorF32       []float32          `json:"vector_f32,omitempty"`
 	K               int                `json:"k"`
 	Filter          map[string]string  `json:"filter"`
 	MinVisible      *Token             `json:"min_visible,omitempty"`
@@ -277,8 +354,14 @@ func validateBatch(batch []Record, d int) error {
 	return nil
 }
 func validateQuery(q Search, d int) error {
-	if err := ValidateVector(q.Vector, d); err != nil {
-		return err
+	if len(q.VectorF32) > 0 {
+		if err := ValidateVectorF32(q.VectorF32, d); err != nil {
+			return err
+		}
+	} else {
+		if err := ValidateVector(q.Vector, d); err != nil {
+			return err
+		}
 	}
 	if q.K < 1 || q.K > 1000 {
 		return errors.New("k must be between 1 and 1000")

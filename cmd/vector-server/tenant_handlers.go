@@ -264,6 +264,22 @@ func newMultiTenantHandler(base http.Handler, mgr *vector.CollectionManager, roo
 			}
 			reply(w, http.StatusOK, map[string]any{"hits": hits, "stats": stats, "partial": false})
 
+		case "checkpoint":
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if ok, code, msg := authorize(r, tenantID, vector.RoleAdmin); !ok {
+				reply(w, code, map[string]string{"error": msg})
+				return
+			}
+			cp, err := mgr.Checkpoint(ctx, tenantID, colName)
+			if err != nil {
+				reply(w, tenantErrorStatus(err), map[string]string{"error": err.Error()})
+				return
+			}
+			reply(w, http.StatusOK, cp)
+
 		case "stats":
 			if r.Method != http.MethodGet {
 				w.WriteHeader(http.StatusMethodNotAllowed)
