@@ -401,6 +401,15 @@ func (c *Catalog) CreateCollection(ctx context.Context, tenantID string, req Cre
 			return Collection{}, err
 		}
 		defer tx.Rollback()
+		// Name uniqueness must be checked in storage, not just this process's cache.
+		if _, err := tx.Get(ctx, c.tenantKey(tenantID)); err != nil {
+			return Collection{}, err
+		}
+		if _, err := tx.Get(ctx, c.collectionKey(tenantID, req.Name)); err == nil {
+			return Collection{}, ErrConflict
+		} else if !tikverr.IsErrNotFound(err) {
+			return Collection{}, err
+		}
 		if err := putJSON(tx, c.collectionKey(tenantID, req.Name), col); err != nil {
 			return Collection{}, err
 		}
@@ -448,6 +457,22 @@ func (c *Catalog) DropCollection(ctx context.Context, tenantID, name string) (Co
 			return Collection{}, err
 		}
 		defer tx.Rollback()
+		// Persist cleanup independently of the public name so recreating that name
+		// cannot hide an older collection's unfinished GC.
+		current, err := tx.Get(ctx, c.collectionKey(tenantID, name))
+		if err != nil {
+			return Collection{}, err
+		}
+		var stored Collection
+		if err = json.Unmarshal(current, &stored); err != nil {
+			return Collection{}, err
+		}
+		if stored.CollectionID != col.CollectionID {
+			return Collection{}, ErrConflict
+		}
+		if err := putJSON(tx, []byte(c.repo.Prefix+"catalog/gc/"+col.CollectionID), col); err != nil {
+			return Collection{}, err
+		}
 		if err := tx.Delete(c.collectionKey(tenantID, name)); err != nil {
 			return Collection{}, err
 		}

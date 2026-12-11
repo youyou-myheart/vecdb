@@ -12,9 +12,13 @@ import (
 )
 
 func TestP0MultiTenantCheckpointAndColdStartRecovery(t *testing.T) {
-	ctx := context.Background()
 	repo, _ := newFakeRepo()
-	objects := partitionObjects()
+	verifyMultiTenantRecovery(t, repo, partitionObjects())
+}
+
+func verifyMultiTenantRecovery(t *testing.T, repo *Repository, objects *Objects) {
+	t.Helper()
+	ctx := context.Background()
 	if err := objects.Ensure(ctx); err != nil {
 		t.Fatal(err)
 	}

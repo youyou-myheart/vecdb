@@ -181,8 +181,7 @@ func (m *CollectionManager) DropCollection(ctx context.Context, tenantID, name s
 	if rt != nil {
 		_ = rt.index.Close()
 	}
-	m.cleanupCollectionKV(ctx, col)
-	return col, nil
+	return col, m.cleanupCollection(ctx, col)
 }
 
 func (m *CollectionManager) runtimeFor(tenantID, name string) (*collectionRuntime, error) {

@@ -178,7 +178,7 @@ func OpenClusterService(ctx context.Context, root *Repository, objects ObjectAPI
 		if cfg.IndexReplication != "graph" || cfg.Replicas != 2 {
 			return nil, errors.New("cluster routing requires graph replication and two replicas")
 		}
-		if cfg.DataBackend == "" && !cfg.ConsumerRetention {
+		if cfg.DataBackend == "" && !cfg.ConsumerRetention && !root.transactionalFencing {
 			rawBackend, e = root.preferRawData(ctx)
 			if e != nil {
 				return nil, e
@@ -217,6 +217,9 @@ func OpenClusterService(ctx context.Context, root *Repository, objects ObjectAPI
 	if e = root.ensureScheduler(ctx, cfg.Scheduler, cfg.BalanceCooldown); e != nil {
 		return nil, e
 	}
+	if root.transactionalFencing && rawBackend {
+		return nil, errors.New("FStore requires DATA_BACKEND=txn; TiKV RawKV is unavailable")
+	}
 	started := false
 	if !rawBackend && cfg.Routing != nil && root.Client != nil {
 		walRoot := *root
@@ -242,6 +245,12 @@ func OpenClusterService(ctx context.Context, root *Repository, objects ObjectAPI
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	c := &ClusterService{indexPolicy: cfg.IndexPolicy.clone(), cachedRouting: true, localOwnerLeases: true, runCtx: runCtx, consumerRetention: cfg.ConsumerRetention, graphReplication: cfg.IndexReplication == "graph", lastSample: time.Now(), replicas: cfg.Replicas, PartitionedService: &PartitionedService{layout: layout, router: IdentityPartitionRouter{layout}, data: map[DataPartitionID]*Repository{}, indexes: map[IndexPartitionID]PartitionIndex{}, dimension: root.Dimension}, coordinator: &Coordinator{leaseReads: cfg.Routing != nil, holdReleasedLeases: true, failureDomain: cfg.FailureDomain, loadBalance: cfg.Scheduler == "load", balanceCooldown: cfg.BalanceCooldown, root: root, ttl: cfg.LeaseTTL.Milliseconds()}, node: node, objects: objects, token: cfg.Token, root: root, locals: map[IndexPartitionID]*localPartition{}, cancel: cancel, done: make(chan struct{}), client: newInternalHTTPClient()}
+	if root.transactionalFencing {
+		c.cachedRouting = false
+		c.localOwnerLeases = false
+		c.coordinator.leaseReads = false
+		c.coordinator.holdReleasedLeases = false
+	}
 	if rawGraph {
 		c.coordinator.rawGraph = rawStore.client.(graphRawClient)
 	}

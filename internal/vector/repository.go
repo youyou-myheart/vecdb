@@ -52,6 +52,20 @@ type Repository struct {
 	raw              *rawDataStore
 	beginTxn         func() (transactionAPI, error)
 	scanLimit        int
+	closeBackend     func() error
+	// FStore uses epoch/CAS fencing on every operation, not PD timestamp leases.
+	transactionalFencing bool
+}
+
+// Close closes the storage client owned by this root repository.
+func (r *Repository) Close() error {
+	if r.closeBackend != nil {
+		return r.closeBackend()
+	}
+	if r.Client != nil {
+		return r.Client.Close()
+	}
+	return nil
 }
 
 func NewRepository(pd []string, namespace string, dimension int) (*Repository, error) {

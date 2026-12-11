@@ -2,6 +2,8 @@
 
 Go 服务提供向量读写、HNSW 和精确检索、属性过滤。TiKV 持久化分片日志与幂等凭证，SeaweedFS 保存图检查点。
 
+也支持可选的 [FStore 后端](docs/fstore.md)：使用 `-tags=fstore` 构建，通过 Go/CGO SDK 将 KV/WAL 和不可变 Blob 存入 FStore。关联 key 按 namespace/Collection 放入同一 route group，不依赖跨 Shard 事务；启动配置、恢复测试和与 TiKV 的语义差异见该文档。
+
 先阅读 [当前架构与分区设计](ARCHITECTURE.md)：其中说明了两层分区、Worker 部署与图副本复制。DataPartition 和 IndexPartition 共用选主与日志接口，Dispatcher 按来源 LSN 续读并投递给目标索引。详见 [分片日志协议与数据流](CLUSTER_ROUTING.md#分片日志接口)。
 
 详细架构、协议与商用开发阶段见 [DESIGN.md](DESIGN.md)。索引实现和验收数据见 [HNSW.md](HNSW.md)。增量消费、升级步骤和并发优化见 [INCREMENTAL.md](INCREMENTAL.md)。两层分区见 [PARTITIONS.md](PARTITIONS.md)：数据按 ID hash 分区，固定簇布局支持独立配置索引分区数，也支持一一映射布局。多进程角色、TiKV 主备选举和故障接管见 [CLUSTER.md](CLUSTER.md)，尚非生产完成版。

@@ -373,6 +373,9 @@ func (m *CollectionManager) persistRouting(ctx context.Context, col Collection, 
 		return err
 	}
 	defer tx.Rollback()
+	if err := m.checkCollectionWritable(ctx, tx, col); err != nil {
+		return err
+	}
 	if err := putJSON(tx, m.colRoutingKey(col), routing); err != nil {
 		return err
 	}
@@ -411,6 +414,22 @@ func (m *CollectionManager) persistMutationWAL(ctx context.Context, col Collecti
 		return err
 	}
 	defer tx.Rollback()
+	if err := m.checkCollectionWritable(ctx, tx, col); err != nil {
+		return err
+	}
+	// A restarted or second manager must never overwrite another writer's WAL
+	// slot using its stale in-memory head. Unknown commits require recovery.
+	var head uint64
+	if raw, err := tx.Get(ctx, m.colWALHeadKey(col)); err == nil {
+		if err = json.Unmarshal(raw, &head); err != nil {
+			return err
+		}
+	} else if !tikverr.IsErrNotFound(err) {
+		return err
+	}
+	if head+1 != lsn {
+		return ErrConflict
+	}
 	now := time.Now().UnixMilli()
 	entry := collectionWALEntry{
 		LSN:       lsn,
@@ -487,39 +506,36 @@ func (m *CollectionManager) Checkpoint(ctx context.Context, tenantID, collection
 			return CollectionCheckpointMeta{}, err
 		}
 		defer tx.Rollback()
+		if err := m.checkCollectionWritable(ctx, tx, col); err != nil {
+			return CollectionCheckpointMeta{}, err
+		}
+		if raw, err := tx.Get(ctx, m.colCheckpointKey(col)); err == nil {
+			var previous CollectionCheckpointMeta
+			if err = json.Unmarshal(raw, &previous); err != nil {
+				return CollectionCheckpointMeta{}, err
+			}
+			if previous.CheckpointLSN > cpLSN {
+				return CollectionCheckpointMeta{}, ErrConflict
+			}
+		} else if !tikverr.IsErrNotFound(err) {
+			return CollectionCheckpointMeta{}, err
+		}
 		if err := putJSON(tx, m.colCheckpointKey(col), meta); err != nil {
 			return CollectionCheckpointMeta{}, err
 		}
 		if err := putJSON(tx, m.colRoutingKey(col), cp.Routing); err != nil {
 			return CollectionCheckpointMeta{}, err
 		}
-		// Trim WAL entries already covered by this checkpoint.
-		if cpLSN > 0 {
-			start := []byte(m.colPrefix(col) + "wal/")
-			end := []byte(fmt.Sprintf("%swal/%020d", m.colPrefix(col), cpLSN+1))
-			it, err := tx.Iter(start, end)
-			if err != nil {
-				return CollectionCheckpointMeta{}, err
-			}
-			var delKeys [][]byte
-			for it.Valid() {
-				delKeys = append(delKeys, append([]byte(nil), it.Key()...))
-				if err := it.Next(); err != nil {
-					it.Close()
-					return CollectionCheckpointMeta{}, err
-				}
-			}
-			it.Close()
-			for _, k := range delKeys {
-				if err := tx.Delete(k); err != nil {
-					return CollectionCheckpointMeta{}, err
-				}
-			}
-		}
 		if err := tx.Commit(ctx); err != nil {
 			return CollectionCheckpointMeta{}, err
 		}
 	}
+	if m.repo != nil {
+		if err := m.trimCheckpointWAL(ctx, col); err != nil {
+			return meta, fmt.Errorf("checkpoint committed; WAL cleanup pending: %w", err)
+		}
+	}
+
 	return meta, nil
 }
 
@@ -531,6 +547,9 @@ func (m *CollectionManager) Load(ctx context.Context) error {
 		return nil
 	}
 	if err := m.catalog.Load(ctx); err != nil {
+		return err
+	}
+	if err := m.resumeCollectionCleanup(ctx); err != nil {
 		return err
 	}
 	tenants := m.catalog.ListTenants()
@@ -564,6 +583,9 @@ func (m *CollectionManager) Load(ctx context.Context) error {
 			}
 			m.runtimes[col.CollectionID] = rt
 			m.mu.Unlock()
+			if err := m.trimCheckpointWAL(ctx, col); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -760,31 +782,195 @@ func (m *CollectionManager) recoverCollection(ctx context.Context, col Collectio
 	}, nil
 }
 
-func (m *CollectionManager) cleanupCollectionKV(ctx context.Context, col Collection) {
-	if m.repo == nil {
-		return
+// Collection deletion is a recoverable saga: Catalog hides the name and records
+// this job atomically, then the collection is fenced, objects and KV are removed,
+// and finally the Catalog job is acknowledged. No cross-route commit is needed.
+func (m *CollectionManager) checkCollectionWritable(ctx context.Context, tx transactionAPI, col Collection) error {
+	_, err := tx.Get(ctx, []byte(m.colPrefix(col)+"deleted"))
+	if err == nil {
+		return ErrFenced
 	}
+	if tikverr.IsErrNotFound(err) {
+		return nil
+	}
+	return err
+}
+func (m *CollectionManager) cleanupCollection(ctx context.Context, col Collection) error {
+	if m.repo == nil {
+		return nil
+	}
+	tombstone := []byte(m.colPrefix(col) + "deleted")
 	tx, err := m.repo.begin()
 	if err != nil {
-		return
+		return err
 	}
-	defer tx.Rollback()
+	if err = tx.Set(tombstone, []byte(col.CollectionID)); err == nil {
+		err = tx.Commit(ctx)
+	}
+	tx.Rollback()
+	if err != nil {
+		return err
+	}
+	if m.objects != nil {
+		if d, ok := m.objects.Client.(interface {
+			DeletePrefix(context.Context, string, string) error
+		}); ok {
+			if err = d.DeletePrefix(ctx, m.objects.Bucket, col.NamespacePrefix); err != nil {
+				return err
+			}
+		}
+	}
 	start := []byte(m.colPrefix(col))
 	end := append(append([]byte(nil), start[:len(start)-1]...), start[len(start)-1]+1)
-	it, err := tx.Iter(start, end)
-	if err != nil {
-		return
+	for {
+		tx, err = m.repo.begin()
+		if err != nil {
+			return err
+		}
+		it, e := tx.Iter(start, end)
+		if e != nil {
+			tx.Rollback()
+			return e
+		}
+		var keys [][]byte
+		for it.Valid() && len(keys) < 256 {
+			if string(it.Key()) != string(tombstone) {
+				keys = append(keys, append([]byte(nil), it.Key()...))
+			}
+			if e = it.Next(); e != nil {
+				break
+			}
+		}
+		it.Close()
+		if e != nil {
+			tx.Rollback()
+			return e
+		}
+		if len(keys) == 0 {
+			tx.Rollback()
+			break
+		}
+		for _, key := range keys {
+			if e = tx.Delete(key); e != nil {
+				break
+			}
+		}
+		if e == nil {
+			e = tx.Commit(ctx)
+		}
+		tx.Rollback()
+		if e != nil {
+			return e
+		}
 	}
-	var keys [][]byte
+	tx, err = m.repo.begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = tx.Delete([]byte(m.repo.Prefix + "catalog/gc/" + col.CollectionID)); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+func (m *CollectionManager) resumeCollectionCleanup(ctx context.Context) error {
+	tx, err := m.repo.begin()
+	if err != nil {
+		return err
+	}
+	it, err := tx.Iter([]byte(m.repo.Prefix+"catalog/gc/"), []byte(m.repo.Prefix+"catalog/gc0"))
+	if err != nil {
+		tx.Rollback()
+		return err
+	}
+	var jobs []Collection
 	for it.Valid() {
-		keys = append(keys, append([]byte(nil), it.Key()...))
-		if err := it.Next(); err != nil {
+		var col Collection
+		if err = json.Unmarshal(it.Value(), &col); err != nil {
+			break
+		}
+		jobs = append(jobs, col)
+		if err = it.Next(); err != nil {
 			break
 		}
 	}
 	it.Close()
-	for _, k := range keys {
-		_ = tx.Delete(k)
+	tx.Rollback()
+	if err != nil {
+		return err
 	}
-	_ = tx.Commit(ctx)
+	for _, col := range jobs {
+		if err = m.cleanupCollection(ctx, col); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// The persisted checkpoint LSN is the durable WAL-GC watermark. Publish the
+// checkpoint first, then delete bounded batches; a crash can leave extra WAL,
+// never remove records needed for recovery. Load resumes unfinished batches.
+func (m *CollectionManager) trimCheckpointWAL(ctx context.Context, col Collection) error {
+	for {
+		tx, err := m.repo.begin()
+		if err != nil {
+			return err
+		}
+		raw, err := tx.Get(ctx, m.colCheckpointKey(col))
+		if tikverr.IsErrNotFound(err) {
+			tx.Rollback()
+			return nil
+		}
+		if err != nil {
+			tx.Rollback()
+			return err
+		}
+		var cp CollectionCheckpointMeta
+		if err = json.Unmarshal(raw, &cp); err != nil {
+			tx.Rollback()
+			return err
+		}
+		if cp.CheckpointLSN == 0 {
+			tx.Rollback()
+			return nil
+		}
+		start := []byte(m.colPrefix(col) + "wal/")
+		end := []byte(fmt.Sprintf("%swal/%020d", m.colPrefix(col), cp.CheckpointLSN+1))
+		if cp.CheckpointLSN == ^uint64(0) {
+			end = []byte(m.colPrefix(col) + "wal0")
+		}
+		it, err := tx.Iter(start, end)
+		if err != nil {
+			tx.Rollback()
+			return err
+		}
+		var keys [][]byte
+		for it.Valid() && len(keys) < 256 {
+			keys = append(keys, append([]byte(nil), it.Key()...))
+			if err = it.Next(); err != nil {
+				break
+			}
+		}
+		it.Close()
+		if err != nil {
+			tx.Rollback()
+			return err
+		}
+		if len(keys) == 0 {
+			tx.Rollback()
+			return nil
+		}
+		for _, key := range keys {
+			if err = tx.Delete(key); err != nil {
+				break
+			}
+		}
+		if err == nil {
+			err = tx.Commit(ctx)
+		}
+		tx.Rollback()
+		if err != nil {
+			return err
+		}
+	}
 }

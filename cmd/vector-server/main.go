@@ -58,15 +58,33 @@ func main() {
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	repo, e := vector.NewRepository(strings.Split(env("PD_ENDPOINTS", "127.0.0.1:12379"), ","), env("NAMESPACE", "demo/default"), dim)
+	var repo *vector.Repository
+	var objects *vector.Objects
+	switch env("STORAGE_BACKEND", "tikv") {
+	case "tikv":
+		repo, e = vector.NewRepository(strings.Split(env("PD_ENDPOINTS", "127.0.0.1:12379"), ","), env("NAMESPACE", "demo/default"), dim)
+		if e == nil {
+			objects, e = vector.NewObjects(env("S3_ENDPOINT", "127.0.0.1:18333"), env("S3_ACCESS_KEY", "poc-access"), env("S3_SECRET_KEY", "poc-secret-local-only"), env("S3_BUCKET", "vector-index-poc"))
+		}
+	case "fstore":
+		if dataBackend == "raw" {
+			log.Fatal("FStore requires DATA_BACKEND=txn")
+		}
+		block, err := strconv.Atoi(env("FSTORE_WRITE_BLOCK_BYTES", "65536"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		repo, objects, e = vector.OpenFStore(vector.FStoreOptions{
+			Master: os.Getenv("FSTORE_MASTER"), Pool: os.Getenv("FSTORE_POOL"),
+			Bucket: env("FSTORE_BUCKET", "vector-index-poc"), WriteBlockBytes: block,
+		}, env("NAMESPACE", "demo/default"), dim)
+	default:
+		log.Fatal("STORAGE_BACKEND must be tikv or fstore")
+	}
 	if e != nil {
 		log.Fatal(e)
 	}
-	defer repo.Client.Close()
-	objects, e := vector.NewObjects(env("S3_ENDPOINT", "127.0.0.1:18333"), env("S3_ACCESS_KEY", "poc-access"), env("S3_SECRET_KEY", "poc-secret-local-only"), env("S3_BUCKET", "vector-index-poc"))
-	if e != nil {
-		log.Fatal(e)
-	}
+	defer repo.Close()
 	partitions, e := strconv.Atoi(env("PARTITIONS", "1"))
 	if e != nil {
 		log.Fatal("invalid PARTITIONS")
@@ -199,7 +217,7 @@ func main() {
 	}
 	defer mgr.Close()
 	if err := mgr.Load(ctx); err != nil {
-		log.Printf("multi-tenant recovery skipped: %v", err)
+		log.Fatalf("multi-tenant recovery failed: %v", err)
 	}
 	handler = newMultiTenantHandler(handler, mgr, token)
 	if cluster != nil {

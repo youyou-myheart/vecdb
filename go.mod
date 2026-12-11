@@ -10,6 +10,7 @@ require (
 	github.com/prometheus/client_golang v1.14.0
 	github.com/prometheus/common v0.39.0
 	github.com/tikv/client-go/v2 v2.0.7
+	github.com/youyou-myheart/FStore/bindings/go v0.0.0-20261210032741-040f0b168085
 	golang.org/x/sync v0.10.0
 )
 
