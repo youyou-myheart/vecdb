@@ -282,13 +282,21 @@ func (r *Repository) mutateGroupOnce(ctx context.Context, batch []*mutationReque
 	for _, q := range batch {
 		keys = append(keys, r.key("record", q.id), r.key("request", q.mutation.RequestID))
 	}
-	values, err := batchGet(ctx, tx, keys)
+	var tail appendCursor
+	var values map[string][]byte
+	if reader, ok := tx.(interface {
+		batchGetWithTail(context.Context, *Repository, [][]byte) (map[string][]byte, uint64, error)
+	}); ok && lease == nil {
+		values, tail.lsn, err = reader.batchGetWithTail(ctx, r, keys)
+		tail.known = true
+	} else {
+		values, err = batchGet(ctx, tx, keys)
+	}
 	if err != nil {
 		return results, err
 	}
 	cached := prefetchedTransaction{transactionAPI: tx, values: values}
 	changed := false
-	var tail appendCursor
 	if lease != nil {
 		tail = appendCursor{lsn: lease.head.Load(), known: true}
 	}

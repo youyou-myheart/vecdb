@@ -15,6 +15,27 @@ import (
 
 var injected = errors.New("injected failure")
 
+func TestMutationEnvelopeCompatibility(t *testing.T) {
+	const digest = "test\"<>&"
+	for _, r := range []Record{
+		{ID: "q\"uote", Revision: 1, Vector: []float64{-0.125, 1e-11}, Payload: map[string]string{"attr": "<>&\n"}},
+		{ID: "delete", Revision: math.MaxUint64, Deleted: true},
+	} {
+		encoded, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, previous := range []IndexPartitionID{"", "i/\"<>&"} {
+			ack, event := mutationEnvelopes(encoded, digest, math.MaxUint64, previous)
+			wantAck, _ := json.Marshal(receipt{Digest: digest, Record: r})
+			wantEvent, _ := json.Marshal(LogEvent{Sequence: math.MaxUint64, Record: r, PreviousIndex: previous})
+			if string(ack) != string(wantAck) || string(event) != string(wantEvent) {
+				t.Fatalf("unexpected envelopes %s %s", ack, event)
+			}
+		}
+	}
+}
+
 // This fake tests application decisions/failure propagation, NOT TiKV concurrency semantics.
 type fakeDB struct {
 	nowMillis                             int64

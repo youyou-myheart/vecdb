@@ -3,6 +3,7 @@
 package vector
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"example.com/vector-storage/internal/blobstate"
+	"github.com/google/uuid"
 	fstore "github.com/youyou-myheart/FStore/bindings/go"
 )
 
@@ -23,6 +25,41 @@ var fstoreRootKey = []byte("\x00vecdb/blob-state-v1")
 type fstoreJournalStorage struct {
 	client *fstore.Client
 	block  int
+}
+
+// Each temporary key contains a single-use allocation name, never a business
+// value. Independent writes suffice: until the root or NEXT is durable the
+// marker has to survive, including a lost Create response.
+func (s *fstoreJournalStorage) allocations(domain string) *fstore.Group {
+	sum := sha256.Sum256([]byte(domain))
+	return s.client.Group([]byte("vecdb-alloc-v1/" + hex.EncodeToString(sum[:])))
+}
+func (s *fstoreJournalStorage) Stage(ctx context.Context, domain, name string) error {
+	_, err := s.allocations(domain).Write(ctx, uuid.NewString(), []fstore.Mutation{{Key: []byte(name), Value: []byte{1}}})
+	return err
+}
+func (s *fstoreJournalStorage) Forget(ctx context.Context, domain, name string) error {
+	_, err := s.allocations(domain).Write(ctx, uuid.NewString(), []fstore.Mutation{{Key: []byte(name), Delete: true}})
+	return err
+}
+func (s *fstoreJournalStorage) Pending(ctx context.Context, domain string) (map[string]uint64, error) {
+	rows, err := s.allocations(domain).ScanAll(ctx, fstore.ScanOptions{Limit: 128})
+	if err != nil {
+		return nil, err
+	}
+	pending := make(map[string]uint64, len(rows))
+	for _, row := range rows {
+		name := string(row.Key)
+		v, err := s.client.Do(ctx, fstore.Request{Op: fstore.BlobGet, Key: []byte("vecdb-state/" + name)})
+		if missingFStore(err) {
+			continue
+		} // Create may still be in flight
+		if err != nil {
+			return nil, err
+		}
+		pending[name] = v.SeqID
+	}
+	return pending, nil
 }
 
 func (s *fstoreJournalStorage) Root(ctx context.Context, domain string) ([]byte, error) {
@@ -85,7 +122,28 @@ func (s *fstoreJournalStorage) Seal(ctx context.Context, id uint64) (io.ReadClos
 	if total != v.Length {
 		return nil, errors.New("journal Blob extent lengths differ")
 	}
-	return &fstoreObjectReader{ctx: ctx, b: &fstoreBlobs{client: s.client, block: 1 << 20}, chunks: chunks}, nil
+	source := &fstoreObjectReader{ctx: ctx, b: &fstoreBlobs{client: s.client, block: 1 << 20}, chunks: chunks}
+	return &journalReader{src: source, Reader: bufio.NewReaderSize(source, int(min(total, 256<<10)))}, nil
+}
+
+// Decode small headers and records from the same bounded Chunk read. A
+// checkpoint cut is an absolute logical offset, possibly across many extents.
+type journalReader struct {
+	*bufio.Reader
+	src *fstoreObjectReader
+}
+
+func (r *journalReader) Close() error { return r.src.Close() }
+func (r *journalReader) SkipTo(off uint64) error {
+	for i, c := range r.src.chunks {
+		if off <= c.Length {
+			r.src.i, r.src.offset = i, off
+			r.Reader.Reset(r.src)
+			return nil
+		}
+		off -= c.Length
+	}
+	return blobstate.ErrCorrupt
 }
 func (s *fstoreJournalStorage) Delete(ctx context.Context, id uint64) error {
 	_, err := s.client.DeleteBlob(ctx, id)
@@ -178,7 +236,7 @@ func (g *fstoreJournalGroup) ConditionalWrite(ctx context.Context, id string, co
 
 type journalCursor struct {
 	Version           uint64
-	Start, End, After string
+	Start, End, After []byte
 	Reverse           bool
 }
 
@@ -211,10 +269,10 @@ func (g *fstoreJournalGroup) Do(ctx context.Context, q fstore.Request) (fstore.R
 		}
 		if len(q.Cursor) > 0 {
 			var cursor journalCursor
-			if json.Unmarshal(q.Cursor, &cursor) != nil || cursor.Start != r.Start || cursor.End != r.End || cursor.Reverse != r.Reverse {
+			if json.Unmarshal(q.Cursor, &cursor) != nil || string(cursor.Start) != r.Start || string(cursor.End) != r.End || cursor.Reverse != r.Reverse || (r.Expected && r.Revision != cursor.Version) {
 				return fstore.Result{}, errors.New("invalid Blob state cursor")
 			}
-			r.After = cursor.After
+			r.After = string(cursor.After)
 			r.Revision = cursor.Version
 			r.Expected = true
 		}
@@ -250,7 +308,7 @@ func (g *fstoreJournalGroup) Do(ctx context.Context, q fstore.Request) (fstore.R
 		out.Value = v.Rows[0].Value
 	}
 	if v.More && len(v.Rows) > 0 {
-		out.Cursor, _ = json.Marshal(journalCursor{v.Revision, r.Start, r.End, v.Rows[len(v.Rows)-1].Key, r.Reverse})
+		out.Cursor, _ = json.Marshal(journalCursor{v.Revision, []byte(r.Start), []byte(r.End), []byte(v.Rows[len(v.Rows)-1].Key), r.Reverse})
 	}
 	return out, nil
 }

@@ -120,6 +120,7 @@ type fstoreTransaction struct {
 	group        *fstoreJournalGroup
 	domain       string
 	ts, revision uint64
+	pinned       bool
 	pending      map[string]*[]byte
 	ctx          context.Context
 	requestID    string
@@ -151,13 +152,31 @@ func (t *fstoreTransaction) selectGroup(ctx context.Context, key []byte) error {
 		}
 		return nil
 	}
-	g := &fstoreJournalGroup{node: t.backend.journal, client: t.backend.client, domain: "vecdb-txn-v1/" + domain}
-	v, err := g.Do(ctx, fstore.Request{Op: fstore.Scan, Start: fstoreStamp, End: append(bytes.Clone(fstoreStamp), 0), Limit: 1})
-	if err != nil {
-		return fstoreConflict(err)
-	}
-	t.group, t.domain, t.revision, t.ctx = g, domain, v.GroupRevision, ctx
+	t.group = &fstoreJournalGroup{node: t.backend.journal, client: t.backend.client, domain: "vecdb-txn-v1/" + domain}
+	t.domain, t.ctx = domain, ctx
+	return nil
+}
 
+// The first actual read pins its own revision, including a missing key.
+// Blind writes still pin before staging any mutations.
+func (t *fstoreTransaction) read(ctx context.Context, q blobstate.Request) (blobstate.Response, error) {
+	q.Domain, q.Expected, q.Revision = t.group.domain, t.pinned, t.revision
+	v, err := t.backend.journal.Execute(ctx, q)
+	if err != nil {
+		return blobstate.Response{}, fstoreConflict(err)
+	}
+	t.revision, t.pinned = v.Revision, true
+	return v, nil
+}
+
+func (t *fstoreTransaction) prepareWrite(key []byte) error {
+	if err := t.selectGroup(t.ctx, key); err != nil {
+		return err
+	}
+	if !t.pinned {
+		_, err := t.read(t.ctx, blobstate.Request{Op: "get"})
+		return err
+	}
 	return nil
 }
 func (t *fstoreTransaction) scan(ctx context.Context, start, end, cursor []byte, limit uint32, reverse bool) (fstore.Result, error) {
@@ -176,7 +195,10 @@ func (t *fstoreTransaction) scan(ctx context.Context, start, end, cursor []byte,
 			return fstore.Result{}, ErrCrossRoute
 		}
 	}
-	v, err := t.group.Do(ctx, fstore.Request{Op: fstore.Scan, Start: start, End: end, Cursor: cursor, Limit: limit, Reverse: reverse, ExpectedRevision: true, Revision: t.revision})
+	v, err := t.group.Do(ctx, fstore.Request{Op: fstore.Scan, Start: start, End: end, Cursor: cursor, Limit: limit, Reverse: reverse, ExpectedRevision: t.pinned, Revision: t.revision})
+	if err == nil {
+		t.revision, t.pinned = v.GroupRevision, true
+	}
 	return v, fstoreConflict(err)
 }
 func prefixEnd(prefix []byte) []byte {
@@ -199,20 +221,20 @@ func (t *fstoreTransaction) Get(ctx context.Context, key []byte) ([]byte, error)
 		}
 		return bytes.Clone(*p), nil
 	}
-	v, err := t.scan(ctx, key, append(bytes.Clone(key), 0), nil, 1, false)
+	v, err := t.read(ctx, blobstate.Request{Op: "get", Keys: []string{string(key)}})
 	if err != nil {
 		return nil, err
 	}
-	if len(v.Entries) == 0 {
+	if len(v.Rows) == 0 {
 		return nil, tikverr.ErrNotExist
 	}
-	return bytes.Clone(v.Entries[0].Value), nil
+	return v.Rows[0].Value, nil
 }
 func (t *fstoreTransaction) Set(key, value []byte) error {
 	if t.submission != nil {
 		return errors.New("cannot edit submitted transaction")
 	}
-	if err := t.selectGroup(t.ctx, key); err != nil {
+	if err := t.prepareWrite(key); err != nil {
 		return err
 	}
 	v := bytes.Clone(value)
@@ -223,7 +245,7 @@ func (t *fstoreTransaction) Delete(key []byte) error {
 	if t.submission != nil {
 		return errors.New("cannot edit submitted transaction")
 	}
-	if err := t.selectGroup(t.ctx, key); err != nil {
+	if err := t.prepareWrite(key); err != nil {
 		return err
 	}
 	t.pending[string(key)] = nil
@@ -376,16 +398,14 @@ func (t *fstoreTransaction) BatchGet(ctx context.Context, keys [][]byte) (map[st
 	if len(keys) == 0 {
 		return out, nil
 	}
-	q := blobstate.Request{Op: "get", Expected: true}
+	q := blobstate.Request{Op: "get"}
 	for _, key := range keys {
 		if err := t.selectGroup(ctx, key); err != nil {
 			return nil, err
 		}
 		q.Keys = append(q.Keys, string(key))
 	}
-	q.Domain = t.group.domain
-	q.Revision = t.revision
-	r, err := t.backend.journal.Execute(ctx, q)
+	r, err := t.read(ctx, q)
 	if err != nil {
 		return nil, fstoreConflict(err)
 	}

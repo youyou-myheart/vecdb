@@ -33,6 +33,66 @@ func mustGraph(t *testing.T, d int) *HNSWIndex {
 	}
 	return i
 }
+func TestHNSWUnchangedVectorRefreshesLabel(t *testing.T) {
+	i := mustGraph(t, 2)
+	defer i.graph.Close()
+	apply := func(g *HNSWIndex, r Record) {
+		t.Helper()
+		if err := g.Apply([]Record{r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := Record{ID: "v", Revision: 1, Vector: []float64{1, 2}, Payload: map[string]string{"color": "red"}}
+	apply(i, r)
+	r.Revision = 2
+	r.Payload = map[string]string{"color": "blue"}
+	apply(i, r)
+	if i.next != 1 || i.live != 1 || i.nodes[1].Revision != 2 {
+		t.Fatal("label not reused", i.nodes)
+	}
+	snap, err := i.ExportState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := RestoreHNSW(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer g.graph.Close()
+	for _, index := range []*HNSWIndex{i, g} {
+		for _, color := range []string{"red", "blue"} {
+			hits, err := index.Search(Search{K: 1, Vector: r.Vector, Filter: map[string]string{"color": color}})
+			if err != nil || (color == "red" && len(hits) != 0) || (color == "blue" && (len(hits) != 1 || hits[0].Revision != 2)) {
+				t.Fatal(color, hits, err)
+			}
+		}
+	}
+	r.Revision = 3
+	d, err := g.GenerateDelta([]Record{r})
+	if err != nil || d.AfterNext != 2 || g.next != 1 || g.nodes[1].Revision != 2 {
+		t.Fatal("non-reversible label", err)
+	}
+	if err = g.ApplyDelta(d, false); err != nil {
+		t.Fatal(err)
+	}
+	if err = g.ApplyDelta(d, true); err != nil {
+		t.Fatal(err)
+	}
+	if g.next != 1 || g.nodes[1].Revision != 2 {
+		t.Fatal(g.nodes)
+	}
+	r.Vector = []float64{3, 4}
+	apply(i, r)
+	if i.next != 2 || i.live != 1 {
+		t.Fatal("changed vector reused old edges")
+	}
+	apply(i, Record{ID: "v", Revision: 4, Deleted: true})
+	r.Revision = 5
+	apply(i, r)
+	if i.next != 3 || i.live != 1 || i.recordLabel["v"] != 3 {
+		t.Fatal("reused deleted label")
+	}
+}
 func TestHeapMatchesFullSort(t *testing.T) {
 	records := dataset(200, 8)
 	i := NewIndex(8)
@@ -355,18 +415,34 @@ func BenchmarkSearch(b *testing.B) {
 
 func TestHNSWAutomaticRebuildEligibility(t *testing.T) {
 	i := mustGraph(t, 8)
+	defer i.graph.Close()
 	records := dataset(300, 8)
-	_ = i.Apply(records)
+	if err := i.Apply(records); err != nil {
+		t.Fatal(err)
+	}
 	if i.NeedsRebuild() {
 		t.Fatal("fresh graph")
 	}
 	for j := 0; j < 150; j++ {
 		r := records[j]
 		r.Revision = 2
-		_ = i.Apply([]Record{r})
+		if err := i.Apply([]Record{r}); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !i.NeedsRebuild() {
-		t.Fatal("stale graph not eligible")
+	if i.NeedsRebuild() || i.Stats().StaleNodes != 0 {
+		t.Fatal("version-only updates left stale nodes", i.Stats())
+	}
+	for j := 0; j < 150; j++ {
+		r := cloneRecord(records[j])
+		r.Revision = 3
+		r.Vector[0] += 1
+		if err := i.Apply([]Record{r}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !i.NeedsRebuild() || i.Stats().StaleNodes != 150 {
+		t.Fatal("stale graph not eligible", i.Stats())
 	}
 	if e := i.Rebuild(context.Background()); e != nil {
 		t.Fatal(e)
@@ -474,6 +550,22 @@ func TestHNSWFilteredANNAndRestoredSearch(t *testing.T) {
 	got, _ := restored.Search(q)
 	if !reflect.DeepEqual(want, got) {
 		t.Fatal("rebuild changed exact results")
+	}
+}
+
+func TestRebuildFoldsOnlyPendingRows(t *testing.T) {
+	i := mustGraph(t, 2)
+	defer i.graph.Close()
+	rows := []Record{{ID: "a", Revision: 1}, {ID: "b", Revision: 1}}
+	i.rebuildDelta = map[string]Record{"a": {ID: "a", Revision: 2, Deleted: true}, "b": {ID: "b", Revision: 2, Vector: []float64{3, 4}}, "later": {ID: "later", Revision: 1}}
+	i.mu.Lock()
+	n := i.foldRebuildChanges(rows)
+	i.mu.Unlock()
+	if n != 0 || len(i.rebuildDelta) != 3 {
+		t.Fatal("busy index lost changes")
+	}
+	if n = i.foldRebuildChanges(rows); n != 2 || !rows[0].Deleted || rows[1].Revision != 2 || len(i.rebuildDelta) != 1 || i.rebuildDelta["later"].Revision != 1 {
+		t.Fatal(n, rows, i.rebuildDelta)
 	}
 }
 

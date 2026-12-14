@@ -44,6 +44,10 @@ func (r *Repository) logHead(ctx context.Context, tx dataReader) (uint64, error)
 	if err != nil {
 		return 0, err
 	}
+	return parseLogTail(prefix, key)
+}
+
+func parseLogTail(prefix string, key []byte) (uint64, error) {
 	if len(key) != len(prefix)+20 {
 		return 0, fmt.Errorf("invalid data log tail key %q", key)
 	}
@@ -97,6 +101,11 @@ func (r *Repository) readEvents(ctx context.Context, after, through uint64, limi
 }
 
 func (r *Repository) readEventsIn(ctx context.Context, tx dataReader, after, through uint64, limit, byteLimit int) (LogBatch, error) {
+	if reader, ok := tx.(interface {
+		readLogWindow(context.Context, *Repository, uint64, uint64, int, int) (LogBatch, error)
+	}); ok {
+		return reader.readLogWindow(ctx, r, after, through, limit, byteLimit)
+	}
 	head, e := r.logHead(ctx, tx)
 	if e != nil {
 		return LogBatch{}, e
@@ -110,6 +119,12 @@ func (r *Repository) readEventsAtHead(ctx context.Context, tx dataReader, after,
 	if e != nil {
 		return out, e
 	}
+	return r.consumeEvents(ctx, out, after, through, limit, byteLimit, tx.Iter)
+}
+
+// Both a remote snapshot and an owner-materialized window must pass the same
+// floor, continuity, dispatch budget and record validation.
+func (r *Repository) consumeEvents(ctx context.Context, out LogBatch, after, through uint64, limit, byteLimit int, scan func([]byte, []byte) (iteratorAPI, error)) (LogBatch, error) {
 	if after > out.Head {
 		return out, ErrInvalidLogCursor
 	}
@@ -129,7 +144,7 @@ func (r *Repository) readEventsAtHead(ctx context.Context, tx dataReader, after,
 	// Bound TiKV's scan too. A short projection must not prefetch hundreds
 	// of subsequent WAL values that the caller will never inspect.
 	end = after + min(end-after, uint64(limit))
-	it, e := tx.Iter(r.logKey(after+1), append(r.logKey(end), 0))
+	it, e := scan(r.logKey(after+1), append(r.logKey(end), 0))
 	if e != nil {
 		return out, e
 	}

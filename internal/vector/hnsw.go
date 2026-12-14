@@ -3,10 +3,13 @@ package vector
 import (
 	"context"
 	"errors"
+	"log"
+	"math"
 	"math/rand"
-
+	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"example.com/vector-storage/internal/ann"
 )
@@ -237,9 +240,9 @@ func (i *HNSWIndex) Apply(batch []Record) error {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	return i.applyLocked(batch)
+	return i.applyLocked(batch, true)
 }
-func (i *HNSWIndex) applyLocked(batch []Record) error {
+func (i *HNSWIndex) applyLocked(batch []Record, reuseLabels bool) error {
 	if i.poison != nil {
 		return i.poison
 	}
@@ -261,7 +264,14 @@ func (i *HNSWIndex) applyLocked(batch []Record) error {
 	for _, id := range ids {
 		r := latest[id]
 		old := i.records[id]
-		if !r.Deleted {
+		// An unchanged vector has the same graph edges. Advance its visible
+		// version and refresh postings below. Compact indexes omit old.Vector,
+		// so they cannot prove equality and take the normal insertion path.
+		label := i.recordLabel[id]
+		if reuseLabels && !r.Deleted && !old.Deleted && label != 0 &&
+			slices.EqualFunc(old.Vector, r.Vector, func(a, b float64) bool { return math.Float64bits(a) == math.Float64bits(b) }) {
+			i.nodes[label] = nodeVersion{id, r.Revision}
+		} else if !r.Deleted {
 			v32 := graphFloat32Vector(i.config.Metric, r.Vector)
 			i.next++
 			if err := i.graph.Add(i.next, v32); err != nil {
@@ -533,6 +543,25 @@ func (i *HNSWIndex) Rebuild(ctx context.Context) error {
 	return i.rebuild(ctx, nil, nil)
 }
 
+// The rebuilding goroutine owns the detached input slice. Pick up newer
+// versions for labels it hasn't built yet. A busy live index never has to
+// yield to this step: skipped changes remain in the usual catch-up map.
+func (i *HNSWIndex) foldRebuildChanges(rows []Record) int {
+	if !i.mu.TryLock() {
+		return 0
+	}
+	defer i.mu.Unlock()
+	merged := 0
+	for j, r := range rows {
+		if next, ok := i.rebuildDelta[r.ID]; ok && next.Revision > r.Revision {
+			rows[j] = next
+			delete(i.rebuildDelta, r.ID)
+			merged++
+		}
+	}
+	return merged
+}
+
 // Reject quality observations superseded by a graph replacement. New data
 // remains eligible and its installation epoch is returned under the index lock.
 func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func() bool) error {
@@ -540,6 +569,7 @@ func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func(
 		return ErrConflict
 	}
 	defer i.rebuildMu.Unlock()
+	started := time.Now()
 	i.mu.Lock()
 	if i.poison != nil {
 		err := i.poison
@@ -571,18 +601,22 @@ func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func(
 			fresh.graph.Close()
 		}
 	}()
-	apply := func(records []Record) error {
-		for _, r := range records {
+	merged := 0
+	apply := func(records []Record, fold bool) error {
+		for j := range records {
+			if fold && j%64 == 0 {
+				merged += i.foldRebuildChanges(records[j:min(j+64, len(records))])
+			}
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			if err := fresh.Apply([]Record{r}); err != nil {
+			if err := fresh.Apply(records[j : j+1]); err != nil {
 				return err
 			}
 		}
 		return nil
 	}
-	if err = apply(records); err != nil {
+	if err = apply(records, true); err != nil {
 		return err
 	}
 	for {
@@ -590,17 +624,18 @@ func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func(
 			return err
 		}
 		i.mu.Lock()
-		delta := snapshotRecords(i.rebuildDelta)
+		delta := i.rebuildDelta
 		i.rebuildDelta = map[string]Record{}
 		if len(delta) > 256 {
 			i.mu.Unlock()
-			if err = apply(delta); err != nil {
+			// Clone and order the detached changes outside the live lock.
+			if err = apply(snapshotRecords(delta), true); err != nil {
 				return err
 			}
 			continue
 		}
 		// At most 256 latest versions are applied while writes are fenced.
-		if err = apply(delta); err != nil {
+		if err = apply(snapshotRecords(delta), false); err != nil {
 			i.mu.Unlock()
 			return err
 		}
@@ -618,6 +653,9 @@ func (i *HNSWIndex) rebuild(ctx context.Context, epoch *uint64, canInstall func(
 		}
 		published = true
 		i.mu.Unlock()
+		if elapsed := time.Since(started); elapsed >= time.Second {
+			log.Printf("HNSW rebuild completed in %v, initial records=%d, coalesced updates=%d", elapsed, len(records), merged)
+		}
 		return nil
 	}
 }

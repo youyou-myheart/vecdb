@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/google/btree"
-	"github.com/google/uuid"
 )
 
 type Root struct {
@@ -39,7 +38,7 @@ type Storage interface {
 
 type Request struct {
 	Domain            string
-	Op                string // read, commit, checkpoint
+	Op                string // read, get, window, commit
 	Expected          bool
 	Revision          uint64
 	Start, End, After string
@@ -49,10 +48,15 @@ type Request struct {
 	Mutations         []Mutation
 	Compares          []Compare
 	Keys              []string
+	// A window reads the last key of [TailStart, TailEnd), point values
+	// and an optional bounded forward scan at one revision.
+	TailStart, TailEnd string
 }
 type Response struct {
 	Revision uint64
 	Rows     []Row
+	Points   []Row
+	TailKey  string
 	More     bool
 	Matched  bool
 	Failed   uint32
@@ -79,17 +83,19 @@ func newTree() *btree.BTreeG[item] {
 }
 
 type engine struct {
-	mu       sync.Mutex
-	domain   string
-	root     Root
-	header   frame
-	raw      []byte
-	writer   Writer
-	bytes    uint64
-	state    *btree.BTreeG[item]
-	version  uint64
-	receipts *btree.BTreeG[receiptItem]
-	poisoned bool
+	mu        sync.Mutex
+	domain    string
+	root      Root
+	live      map[uint64]bool // all segments and snapshot reachable from this epoch
+	retired   map[uint64]bool // published GC work not yet confirmed
+	gcRunning bool
+	raw       []byte
+	writer    Writer
+	bytes     uint64
+	state     *btree.BTreeG[item]
+	version   uint64
+	receipts  *btree.BTreeG[receiptItem]
+	poisoned  bool
 	// One background checkpoint per domain. The immutable COW tree is read by
 	// its worker, while online writes modify the new tree. Deletes cannot revive
 	// an older value: the clone owns its old version; subsequent logs carry DEL.
@@ -124,7 +130,7 @@ func (e *engine) apply(f frame) error {
 // successor is reachable only through a complete NEXT record in its parent;
 // therefore an old writer cannot publish a fresh writable segment behind us.
 func (n *Node) recover(ctx context.Context, e *engine, previous uint64) error {
-	seen := make(map[uint64]bool)
+	seen := e.live
 	var replay func(uint64, uint64) error
 	replay = func(id, offset uint64) error {
 		if id == 0 {
@@ -145,26 +151,28 @@ func (n *Node) recover(ctx context.Context, e *engine, previous uint64) error {
 			return fmt.Errorf("%w: missing header", ErrCorrupt)
 		}
 		if offset == 0 && h.Snapshot != 0 {
+			if seen[h.Snapshot] {
+				return ErrCorrupt
+			}
+			seen[h.Snapshot] = true
 			if err = n.restore(ctx, e, h.Snapshot); err != nil {
 				return err
 			}
 		}
-		if len(h.Garbage) > 0 {
-			n.gc(h.Garbage)
+		if offset == 0 {
+			for _, id := range h.Garbage {
+				e.retired[id] = true
+			}
 		}
 		if offset == 0 {
 			if err = replay(h.Previous, h.PreviousOffset); err != nil {
 				return err
 			}
-		} else {
-			if offset < reader.count {
-				return ErrCorrupt
-			}
-			if _, err = io.CopyN(io.Discard, reader, int64(offset-reader.count)); err != nil {
-				return ErrCorrupt
-			}
+		} else if err = reader.skipTo(offset); err != nil {
+			return err
 		}
 		for {
+			before := reader.count
 			f, err := decodeFrame(reader)
 			if err == io.EOF || err == io.ErrUnexpectedEOF {
 				return nil
@@ -174,6 +182,7 @@ func (n *Node) recover(ctx context.Context, e *engine, previous uint64) error {
 			}
 			switch f.Kind {
 			case 2:
+				e.sinceSnapshot += reader.count - before
 				if err = e.apply(f); err != nil {
 					return err
 				}
@@ -192,7 +201,15 @@ func (n *Node) recover(ctx context.Context, e *engine, previous uint64) error {
 			}
 		}
 	}
-	return replay(previous, 0)
+	if err := replay(previous, 0); err != nil {
+		return err
+	}
+	for id := range e.retired {
+		if id == 0 || e.live[id] {
+			return fmt.Errorf("%w: invalid retirement list", ErrCorrupt)
+		}
+	}
+	return nil
 }
 
 type countedReader struct {
@@ -204,6 +221,23 @@ func (r *countedReader) Read(p []byte) (int, error) {
 	n, err := r.Reader.Read(p)
 	r.count += uint64(n)
 	return n, err
+}
+
+func (r *countedReader) skipTo(offset uint64) error {
+	if offset < r.count || offset > 1<<63-1 {
+		return ErrCorrupt
+	}
+	if seek, ok := r.Reader.(interface{ SkipTo(uint64) error }); ok {
+		if err := seek.SkipTo(offset); err != nil {
+			return err
+		}
+		r.count = offset
+		return nil
+	}
+	if _, err := io.CopyN(io.Discard, r, int64(offset-r.count)); err != nil {
+		return fmt.Errorf("%w: checkpoint offset: %w", ErrCorrupt, err)
+	}
+	return nil
 }
 
 func (n *Node) append(ctx context.Context, e *engine, f frame) error {
@@ -220,7 +254,7 @@ func (n *Node) append(ctx context.Context, e *engine, f frame) error {
 	return nil
 }
 func (n *Node) rotate(ctx context.Context, e *engine) error {
-	w, b, err := n.initialized(ctx, e.root.Epoch+"/segment", frame{Kind: 1})
+	w, b, err := n.initialized(ctx, e.domain, e.root.Epoch+"/segment", frame{Kind: 1})
 	if err != nil {
 		return err
 	}
@@ -233,12 +267,14 @@ func (n *Node) rotate(ctx context.Context, e *engine) error {
 	if err = n.append(ctx, e, frame{Kind: 3, Next: w.ID()}); err != nil {
 		return err
 	}
+	w.finish(false)
 	if err = e.writer.Close(ctx); err != nil {
 		e.poisoned = true
 		return err
 	}
 	_ = e.writer.Release(context.Background())
 	e.writer = w
+	e.live[w.ID()] = true
 	e.bytes = uint64(len(b))
 	ok = true
 	return nil
@@ -251,11 +287,11 @@ func (n *Node) perform(ctx context.Context, e *engine, q Request) (Response, err
 		return Response{}, errStale
 	}
 	out := Response{Revision: e.version}
-	if q.Op == "read" || q.Op == "get" {
+	if q.Op == "read" || q.Op == "get" || q.Op == "window" {
 		if q.Expected && q.Revision != e.version {
 			return out, ErrConflict
 		}
-		if q.Op == "get" {
+		if q.Op == "get" || q.Op == "window" {
 			if len(q.Keys) > 4096 {
 				return out, errors.New("too many Blob state keys")
 			}
@@ -264,11 +300,30 @@ func (n *Node) perform(ctx context.Context, e *engine, q Request) (Response, err
 					out.Rows = append(out.Rows, Row{key, bytes.Clone(v.value)})
 				}
 			}
-			return out, nil
+			if q.Op == "get" {
+				return out, nil
+			}
+			if q.TailEnd <= q.TailStart || q.Reverse {
+				return out, errors.New("invalid Blob state window")
+			}
+			out.Points, out.Rows = out.Rows, nil
+			e.state.DescendLessOrEqual(item{key: q.TailEnd}, func(v item) bool {
+				if v.key == q.TailEnd {
+					return true
+				}
+				if v.key >= q.TailStart {
+					out.TailKey = v.key
+				}
+				return false
+			})
+			if q.Limit == 0 {
+				return out, nil
+			}
 		}
 		if q.Limit < 1 || q.Limit > 4096 || q.End == "" || q.End <= q.Start {
 			return out, errors.New("invalid Blob state scan")
 		}
+		size := 0
 		visit := func(v item) bool {
 			if v.key < q.Start {
 				return !q.Reverse
@@ -279,17 +334,22 @@ func (n *Node) perform(ctx context.Context, e *engine, q Request) (Response, err
 			if q.After != "" && ((!q.Reverse && v.key <= q.After) || (q.Reverse && v.key >= q.After)) {
 				return true
 			}
-			if len(out.Rows) == q.Limit {
+			if len(out.Rows) == q.Limit || size >= 8<<20 {
 				out.More = true
 				return false
 			}
 			out.Rows = append(out.Rows, Row{v.key, bytes.Clone(v.value)})
+			size += len(v.value)
 			return true
 		}
 		if q.Reverse {
-			e.state.DescendLessOrEqual(item{key: q.End}, visit)
+			start := q.End
+			if q.After != "" && q.After < start {
+				start = q.After
+			}
+			e.state.DescendLessOrEqual(item{key: start}, visit)
 		} else {
-			e.state.AscendGreaterOrEqual(item{key: q.Start}, visit)
+			e.state.AscendGreaterOrEqual(item{key: max(q.Start, q.After)}, visit)
 		}
 		return out, nil
 	}
@@ -352,7 +412,7 @@ func parseRoot(raw []byte) (Root, error) {
 // An unpublished header has no user ACKs or incoming links. It is safe to
 // abandon it and allocate a different PG when a replica is unavailable. Once
 // linked, failures MUST go through closing/recovery, never this retry path.
-func (n *Node) initialized(ctx context.Context, name string, h frame) (Writer, []byte, error) {
+func (n *Node) initialized(ctx context.Context, domain, name string, h frame) (*candidate, []byte, error) {
 	raw, err := encode(h)
 	if err != nil {
 		return nil, nil, err
@@ -361,7 +421,7 @@ func (n *Node) initialized(ctx context.Context, name string, h frame) (Writer, [
 		if err = ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		w, e := n.storage.Create(ctx, name+"/"+uuid.NewString())
+		w, e := n.candidate(ctx, domain, name)
 		if e != nil {
 			return nil, nil, e
 		}
@@ -369,9 +429,7 @@ func (n *Node) initialized(ctx context.Context, name string, h frame) (Writer, [
 		if err == nil {
 			return w, raw, nil
 		}
-		cleanup, cancel := context.WithTimeout(n.ctx, 5*time.Second)
-		_ = n.storage.Delete(cleanup, w.ID())
-		cancel()
+		w.finish(true)
 		_ = w.Release(context.Background())
 		if !errors.Is(err, ErrUnavailable) {
 			return nil, nil, err

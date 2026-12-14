@@ -102,7 +102,8 @@ func (i *HNSWIndex) GenerateDelta(batch []Record) (GraphDelta, error) {
 	if err := i.graph.BeginPatch(); err != nil {
 		return d, err
 	}
-	if err := i.applyLocked(batch); err != nil {
+	// Reversible deltas describe new labels only, never in-place edits.
+	if err := i.applyLocked(batch, false); err != nil {
 		i.poison = errors.Join(ErrGraphCorrupt, err)
 		return d, i.poison
 	}

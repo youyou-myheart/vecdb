@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -305,6 +306,30 @@ type appendCursor struct {
 	known bool
 }
 
+// Reuse the exact serialized record for both envelopes. Re-encoding a
+// high-dimensional vector three times holds up every write in the group.
+// Non-numeric fields always go through encoding/json, including routing IDs.
+func mutationEnvelopes(record []byte, digest string, sequence uint64, previous IndexPartitionID) ([]byte, []byte) {
+	d, _ := json.Marshal(digest)
+	ack := make([]byte, 0, len(record)+len(d)+24)
+	ack = append(ack, `{"digest":`...)
+	ack = append(ack, d...)
+	ack = append(ack, `,"record":`...)
+	ack = append(ack, record...)
+	ack = append(ack, '}')
+	event := make([]byte, 0, len(record)+len(previous)+72)
+	event = append(event, `{"sequence":`...)
+	event = strconv.AppendUint(event, sequence, 10)
+	event = append(event, `,"record":`...)
+	event = append(event, record...)
+	if previous != "" {
+		index, _ := json.Marshal(previous)
+		event = append(event, `,"previous_index":`...)
+		event = append(event, index...)
+	}
+	return ack, append(event, '}')
+}
+
 // Semantic conflicts are detected before any Set, so a group can reject one
 // request without dropping unrelated valid requests. Storage errors abort it.
 func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q preparedMutation, tail *appendCursor) (Record, bool, error) {
@@ -332,8 +357,10 @@ func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q prepared
 	if e != nil {
 		return Record{}, false, e
 	}
-	encoded, _ := json.Marshal(rec)
-	ack, _ := json.Marshal(receipt{Digest: digest, Record: rec})
+	encoded, e := json.Marshal(rec)
+	if e != nil {
+		return Record{}, false, e
+	}
 	if !tail.known {
 		tail.lsn, e = r.logHead(ctx, tx)
 		if e != nil {
@@ -351,7 +378,7 @@ func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q prepared
 			prevIndex = oldIdx
 		}
 	}
-	event, _ := json.Marshal(LogEvent{Sequence: sequence, Record: rec, PreviousIndex: prevIndex})
+	ack, event := mutationEnvelopes(encoded, digest, sequence, prevIndex)
 	for k, v := range map[string][]byte{string(r.key("record", id)): encoded, string(r.logKey(sequence)): event, string(reqKey): ack} {
 		if e = tx.Set([]byte(k), v); e != nil {
 			return Record{}, false, e

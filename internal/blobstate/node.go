@@ -196,7 +196,8 @@ func (n *Node) Execute(ctx context.Context, q Request) (Response, error) {
 }
 
 func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []byte, old Root) error {
-	w, header, err := n.initialized(ctx, "journal", frame{Kind: 1, Previous: old.Blob})
+	pending := n.pending(ctx, domain)
+	w, header, err := n.initialized(ctx, domain, "journal", frame{Kind: 1, Previous: old.Blob})
 	if err != nil {
 		return err
 	}
@@ -213,9 +214,11 @@ func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []b
 		return err
 	}
 	if !matched {
+		w.finish(true)
 		return errStale
 	}
-	e := &engine{domain: domain, root: r, header: frame{Kind: 1, Previous: old.Blob}, raw: raw, writer: w, bytes: uint64(len(header)), state: newTree(), receipts: newReceipts()}
+	w.finish(false)
+	e := &engine{domain: domain, root: r, live: map[uint64]bool{w.ID(): true}, retired: make(map[uint64]bool), raw: raw, writer: w, bytes: uint64(len(header)), state: newTree(), receipts: newReceipts()}
 	if err = n.recover(ctx, e, old.Blob); err != nil {
 		return err
 	}
@@ -233,6 +236,8 @@ func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []b
 		s.engine.mu.Unlock()
 	}
 	s.engine = e
+	n.sweep(e, pending)
+	n.gc(e)
 	ok = true
 	return nil
 }

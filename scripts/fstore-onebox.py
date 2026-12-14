@@ -64,7 +64,7 @@ def verify(root):
                 result=subprocess.run([TEST_BINARY,'-test.run='+pattern,'-test.v','-test.timeout=240s'],env=dict(env,VECDB_FSTORE_STAGE=stage),stdout=log,stderr=subprocess.STDOUT,timeout=250)
             if result.returncode:raise AssertionError((label,(root/(label+'.log')).read_text()))
             print('PASS',label,flush=True)
-        run('adapter', '^TestFStore(Transactions|Objects|MultiTenantRecovery|Fencing|ClusterCapabilities|OrdinaryMutationsConcurrentWAL|OrdinaryGroupCapacity|BlobJournal|LegacyJournalRejected)$')
+        run('adapter', '^TestFStore(Transactions|Objects|MultiTenantRecovery|Fencing|ClusterCapabilities|OrdinaryMutationsConcurrentWAL|OrdinaryGroupCapacity|BlobJournal|JournalRecoveryEdges|LegacyJournalRejected|LegacyMigration)$')
         run('write-before-crash','^TestFStoreProcessRestart$','write')
         info=json.loads((root/'scenario.json').read_text())
         first=leaders()[info['shard']];metas[first].stop(kill=True)

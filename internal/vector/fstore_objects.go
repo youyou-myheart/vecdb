@@ -282,7 +282,9 @@ func (r *fstoreObjectReader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 	if uint64(len(v)) != n {
-		return 0, io.ErrUnexpectedEOF
+		// Only EOF at the recorded logical end may denote an incomplete
+		// last journal frame. A short RPC within an extent is a read error.
+		return 0, fmt.Errorf("short Blob read at offset %d: got %d of %d bytes: %w", r.offset, len(v), n, io.ErrUnexpectedEOF)
 	}
 	copy(p, v)
 	r.offset += n

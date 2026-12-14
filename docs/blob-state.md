@@ -6,9 +6,10 @@
 
 ## 地址、格式与路由
 
-每个逻辑域的 FMeta route group 只保存 `\0vecdb/blob-state-v1`，包含 format、epoch、
+每个新建逻辑域的 FMeta route group 只保存 `\0vecdb/blob-state-v1`，包含 format、epoch、
 owner、peer address、根 Blob seq_id。namespace 和 Collection 沿用原隔离域，Bucket
-单独一域。根位置变更仅发生于选主和 Checkpoint 的写入者换代。
+单独一域。根位置变更仅发生于选主和 Checkpoint 的写入者换代。离线导入的域保留旧键，
+后续只读根索引。临时分配名称隔离在单独的 route group。
 
 日志帧为 `VBS1 | uint32 payload_length | uint32 CRC32C | payload`，整数小端序。
 payload 使用 Go gob 编码，最大 32 MiB。帧类型有 HEADER、MUTATION、NEXT、
@@ -52,16 +53,26 @@ owner；与接管重叠的旧请求可以排在接管前。Append 失败使 writ
 默认段目标 64 MiB，累计追加约 256 MiB 后后台 Checkpoint。块大小仍受用户 Space
 Chunk 容量限制，默认每次 Append 64 KiB。可通过 FStoreOptions 调整阈值。
 
-1. 记录当前 Blob 的帧边界偏移 cut、revision R，克隆两棵 COW 有序树；切点没有网络 I/O。
+1. 记录当前 Blob 的帧边界偏移 cut、revision R，克隆两棵 COW 有序树。
+   从内存引用清单复制可回收的段 ID 和未完成删除项，切点没有网络 I/O，无需回读旧日志。
 2. 在线操作继续修改新树；后台按约 256 KiB 状态批次、512 条回执批次写快照。
 3. 写 SNAPSHOT_END，关闭并验证快照 Blob 的最终长度。
-4. 安装含 snapshot/cut/GC 列表的新根。旧活动段关闭后新根接收请求。
+4. 在锁外准备含 snapshot/cut/GC 列表的新根。发布和关闭旧活动段期间串行，
+   cut 所在段和上传期间的切段仍可达。上传期间新增的字节保留在下一轮快照预算中。
 5. 只有新根成功 CAS 后，旧日志前缀和旧快照才可删除。删除失败不影响快照有效性，
    新根保留重试 ID，恢复或下一轮 Checkpoint 继续处理。
 
 快照恢复必须看到完整 END；不能像活动日志一样忽略未完整快照。删除不从旧树回填：
 cut 偏移后的 DELETE 在恢复时覆盖旧快照。日志不因业务 Prune 删除而立即回收，必须先
 有包含该删除结果的已发布状态快照。
+恢复读取以最多 256 KiB 缓冲合并逐帧小读，按已确认的 Chunk 长度定位到 cut。
+Chunk 内部短读会报错，不能当作日志末尾。恢复发现可达 ID 同时出现在回收列表时中止。
+
+新日志段和快照执行 Create 前，先把单次使用的名称写到
+`vecdb-alloc-v1/<SHA256(domain)>`。链接或换根明确成功后清除名称，明确失败时
+先删除候选 Blob。应答丢失时保留名称。下一任写入者在抢主前记录候选集，赢得 CAS、
+封闭并恢复旧链、复核当前根后，再区分已引用和无引用的候选。已引用的仅清除标记，
+无引用的才调用 DeleteBlob。普通业务写不产生分配标记。
 
 内部批次去重保留 24 小时；过期回执由 Checkpoint 清理。业务 request/<id> 等回执
 是普通状态内容，由业务层自身决定保留时间。这里不擅自缩短业务幂等契约。
@@ -70,11 +81,11 @@ cut 偏移后的 DELETE 在恢复时覆盖旧快照。日志不因业务 Prune �
 
 - 内存后端；每个域的状态仍需放入内存，尚未提供 RocksDB 后端。
 - Checkpoint 序列化在后台，但正常日志切段和最终换根仍有短暂串行 I/O；不承诺零停顿。
-- 竞选前创建但从未成功发布的根/子段可能成为孤儿 Blob；当前没有按名称扫描的
-  孤儿收集器。已发布日志的回收有持久化重试列表，不能与未发布孤儿混淆。
+- 只回收有分配标记、可解析成 Blob ID 的候选。旧版未登记的孤儿无法自动识别。
+  如果解析不到名称，Create 可能仍在途，保留标记待下次接管再查，少量空标记可能长期存在。
 - 普通日志无副本成功要求下降。节点故障导致新 Blob 不能达到原有写入要求时，
   新主不会提前服务。选主 CAS 成功不能替代 Blob 数据面的可用性条件。
-- 旧 KV 格式需离线迁移；本实现拒绝混用，没有自动转换或回滚工具。
+- 旧 KV 格式使用 [fstore-migrate 离线导入](fstore.md#旧版-fstore-kv-离线导入)，禁止混用。
 
 ## 验证
 
