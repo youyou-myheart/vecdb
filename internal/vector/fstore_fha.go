@@ -124,6 +124,7 @@ func newJournalAuthority(o FStoreOptions, storage *fstoreJournalStorage) (blobst
 	d := &fhaDirectory{storage: storage, bootstrap: o.FHABootstrap, adopt: o.FHAAdopt, stop: make(chan struct{}), done: make(chan struct{})}
 	pool := sha256.Sum256([]byte(o.Pool))
 	d.options.Group = "vecdb-journal-v1-" + hex.EncodeToString(pool[:])
+	d.options.Master, d.options.Provision = o.Master, o.FHABootstrap
 	d.options.AutoElection = true
 	for i, v := range voters {
 		d.options.Voters[i] = strings.TrimSpace(v)
@@ -177,7 +178,7 @@ func (d *fhaDirectory) submit(ctx context.Context, entry directoryEntry) error {
 	}
 }
 
-func (d *fhaDirectory) localTerm(s fha.Status) blobstate.Term {
+func (d *fhaDirectory) localTerm(s fha.Term) blobstate.Term {
 	return blobstate.Term{Owner: d.options.NodeID, Address: d.address, ConfigEpoch: s.ConfigEpoch, Slot: s.Slot}
 }
 
@@ -201,7 +202,7 @@ func (d *fhaDirectory) maintain() {
 			continue
 		}
 		owner := *d.machine.hint.Load()
-		if term := d.localTerm(s); owner.Term != term {
+		if term := d.localTerm(fha.Term{ConfigEpoch: s.ConfigEpoch, Slot: s.Slot}); owner.Term != term {
 			owner.Term = term
 			if owner.Instance == "" {
 				owner.Instance = uuid.NewString()
@@ -224,17 +225,19 @@ func (d *fhaDirectory) maintain() {
 }
 
 func (d *fhaDirectory) Current(ctx context.Context) (blobstate.Term, error) {
-	s, err := d.group.Status(ctx)
-	if err != nil {
-		return blobstate.Term{}, err
-	}
+	term, err := d.group.ReadTerm(ctx)
 	hint := d.machine.hint.Load().Term
-	if s.Leader {
-		if s.Readable && hint == d.localTerm(s) {
+	switch {
+	case err == nil:
+		if hint == d.localTerm(term) {
 			return hint, nil
 		}
-	} else if hint.Owner != d.options.NodeID {
-		return hint, nil
+	case errors.Is(err, fha.ErrNotLeader):
+		if hint.Owner != d.options.NodeID {
+			return hint, nil
+		}
+	case !errors.Is(err, fha.ErrNoLease):
+		return blobstate.Term{}, err
 	}
 	return blobstate.Term{}, nil
 }

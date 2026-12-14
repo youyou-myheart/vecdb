@@ -102,6 +102,21 @@ func (n *Node) local(ctx context.Context, q Request, term Term, forwarded bool) 
 	if err != nil {
 		return Response{}, err
 	}
+	// Never hold the slot while waiting for a busy journal. The term is
+	// immutable, poisoning is final, and perform rechecks under the engine
+	// lock before accessing any data. Recovery still has exclusive admission.
+	if forwarded {
+		if !s.mu.TryRLock() {
+			return Response{}, errRecovering
+		}
+	} else {
+		s.mu.RLock()
+	}
+	e := s.engine
+	s.mu.RUnlock()
+	if e != nil && e.term == term && !e.poisoned.Load() {
+		return n.perform(ctx, e, q)
+	}
 	if forwarded {
 		if !s.mu.TryLock() {
 			return Response{}, errRecovering
@@ -109,14 +124,14 @@ func (n *Node) local(ctx context.Context, q Request, term Term, forwarded bool) 
 	} else {
 		s.mu.Lock()
 	}
-	e := s.engine
-	ready := e != nil && e.term == term
-	if ready {
-		e.mu.Lock()
-		ready = !e.poisoned
-		e.mu.Unlock()
-	}
-	if !ready {
+	e = s.engine
+	if e == nil || e.term != term || e.poisoned.Load() {
+		// A delayed request may have observed a different term before
+		// another goroutine recovered the slot.
+		if err := n.checkTerm(ctx, term); err != nil {
+			s.mu.Unlock()
+			return Response{}, err
+		}
 		raw, err := n.root(ctx, term, q.Domain)
 		if err == nil {
 			var previous Root

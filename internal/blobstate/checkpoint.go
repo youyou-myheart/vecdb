@@ -50,7 +50,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 		}
 	}()
 	e.mu.Lock()
-	if e.poisoned {
+	if e.poisoned.Load() {
 		e.mu.Unlock()
 		return errStale
 	}
@@ -181,7 +181,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	}()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.poisoned || !bytes.Equal(e.raw, oldRaw) {
+	if e.poisoned.Load() || !bytes.Equal(e.raw, oldRaw) {
 		return errStale
 	}
 	r := Root{Format: 1, Epoch: uuid.NewString(), Owner: n.id, Address: n.address, Blob: next.ID()}
@@ -191,7 +191,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	matched, err := n.publish(ctx, e.term, e.domain, oldRaw, raw)
 	if err != nil || !matched {
 		discard = err == nil
-		e.poisoned = true
+		e.poisoned.Store(true)
 		if err != nil {
 			return err
 		}
@@ -200,7 +200,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	// Cleanup happens after releasing e.mu; the durable root owns both IDs.
 	published = true
 	if err = e.writer.Close(ctx); err != nil {
-		e.poisoned = true
+		e.poisoned.Store(true)
 		return err
 	}
 	_ = e.writer.Release(context.Background())

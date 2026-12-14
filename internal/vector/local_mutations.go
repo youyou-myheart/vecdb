@@ -33,6 +33,7 @@ func (g *localMutationGroups) group(r *Repository) (*mutationGroup, error) {
 	}
 	group := newMutationGroup(context.Background(), r, &g.metrics, r.Prefix)
 	group.splitRejected = g.splitRejected
+	group.coalesce = &localCoalescer{}
 	g.groups[r.Prefix] = group
 	return group, nil
 }

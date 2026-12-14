@@ -29,7 +29,7 @@ type Options struct {
 	SegmentBytes, CheckpointBytes uint64
 }
 type slot struct {
-	mu     sync.Mutex
+	mu     sync.RWMutex
 	engine *engine
 }
 type Node struct {
@@ -144,9 +144,9 @@ func (n *Node) Execute(ctx context.Context, q Request) (Response, error) {
 			e := s.engine
 			s.mu.Unlock()
 			if e != nil {
-				e.mu.Lock()
+				e.mu.RLock()
 				match := bytes.Equal(e.raw, raw)
-				e.mu.Unlock()
+				e.mu.RUnlock()
 				if match {
 					out, err := n.perform(ctx, e, q)
 					if !errors.Is(err, errStale) && !errors.Is(err, ErrUnavailable) {
@@ -244,7 +244,7 @@ func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []b
 	}
 	if s.engine != nil {
 		s.engine.mu.Lock()
-		s.engine.poisoned = true
+		s.engine.poisoned.Store(true)
 		_ = s.engine.writer.Release(context.Background())
 		s.engine.mu.Unlock()
 	}
@@ -277,7 +277,7 @@ func (n *Node) Close() error {
 		if s.engine != nil {
 			s.engine.mu.Lock()
 			_ = s.engine.writer.Release(context.Background())
-			s.engine.poisoned = true
+			s.engine.poisoned.Store(true)
 			s.engine.mu.Unlock()
 		}
 		s.mu.Unlock()
@@ -357,9 +357,9 @@ func (n *Node) peer(ctx context.Context, in *wrapperspb.BytesValue) (*wrapperspb
 					if e == nil {
 						err = errStale
 					} else {
-						e.mu.Lock()
+						e.mu.RLock()
 						matches := bytes.Equal(e.raw, raw)
-						e.mu.Unlock()
+						e.mu.RUnlock()
 						if !matches {
 							err = errStale
 						} else {

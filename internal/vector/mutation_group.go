@@ -27,7 +27,28 @@ type mutationRequest struct {
 	result   chan mutationResult
 }
 
+// Only local FStore WALs use a short, demand-driven group commit window.
+// A single producer has a target of one and never starts a timer.
+type localCoalescer struct {
+	target int
+	last   time.Time
+}
+
+const (
+	localBatchWindow = 250 * time.Microsecond
+	localBatchIdle   = 2 * time.Millisecond
+)
+
+func (c *localCoalescer) shouldWait(now time.Time, previous, queued, size int) bool {
+	if previous > 0 {
+		c.target = min(previous+queued, mutationGroupRecords)
+		c.last = now
+	}
+	return queued > 0 && queued < c.target && size < mutationGroupBytes && now.Sub(c.last) < localBatchIdle
+}
+
 type mutationGroup struct {
+	coalesce      *localCoalescer
 	proofs        graphCommitProofs
 	lease         *appendLease
 	rawWriter     *rawShardWriter
@@ -106,7 +127,9 @@ func (b *mutationGroup) mutate(ctx context.Context, id string, m Mutation, delet
 			if b.running {
 				b.queue = append(b.queue, r)
 				b.bytes += q.size
-				if b.rawWriter != nil && (len(b.queue) == 1 || b.rawQueueFull()) {
+				if c := b.coalesce; c != nil && c.target > 1 && (len(b.queue) == c.target || b.bytes >= mutationGroupBytes) {
+					b.signalLocked()
+				} else if b.rawWriter != nil && (len(b.queue) == 1 || b.rawQueueFull()) {
 					b.signalLocked()
 				}
 			} else {
@@ -114,7 +137,11 @@ func (b *mutationGroup) mutate(ctx context.Context, id string, m Mutation, delet
 				// arriving while it runs go into the next batch.
 				b.running = true
 				b.wg.Add(1)
-				if b.rawWriter == nil {
+				if b.coalesce != nil {
+					// Include already admitted peers in the very first commit.
+					b.queue, b.bytes = []*mutationRequest{r}, q.size
+					go b.drain(nil)
+				} else if b.rawWriter == nil {
 					go b.drain([]*mutationRequest{r})
 				} else {
 					if b.rawCtx == nil {
@@ -161,7 +188,10 @@ func (b *mutationGroup) close() {
 
 func (b *mutationGroup) drain(batch []*mutationRequest) {
 	defer b.wg.Done()
-	for ; len(batch) != 0; batch = b.takeBatch() {
+	if batch == nil {
+		batch = b.takeBatch(0)
+	}
+	for ; len(batch) != 0; batch = b.takeBatch(len(batch)) {
 		active := batch[:0]
 		for _, q := range batch {
 			if err := q.ctx.Err(); err != nil {
@@ -216,9 +246,23 @@ func (b *mutationGroup) appendBatch(ctx context.Context, batch []*mutationReques
 	return results, err
 }
 
-func (b *mutationGroup) takeBatch() []*mutationRequest {
+func (b *mutationGroup) takeBatch(previous int) []*mutationRequest {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	// Count the previous senders plus arrivals during their commit. Wake
+	// as soon as that target is reached. Later arrivals never reset the timer.
+	if c := b.coalesce; c != nil && !b.closed && c.shouldWait(time.Now(), previous, len(b.queue), b.bytes) {
+		changed := b.changed
+		b.mu.Unlock()
+		timer := time.NewTimer(localBatchWindow)
+		select {
+		case <-changed:
+		case <-timer.C:
+		case <-b.ctx.Done():
+		}
+		timer.Stop()
+		b.mu.Lock()
+	}
 	batch := b.queue
 	b.queue, b.bytes = nil, 0
 	if len(batch) == 0 {

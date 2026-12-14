@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 )
 
 // Storage model for pausing at the exact boundary between a complete Blob
@@ -82,5 +83,90 @@ func TestTermChangedDuringAppend(t *testing.T) {
 	}
 	if !store.blobs[old.root.Blob].sealed || s.engine == old || store.cas != 0 || len(store.roots) != 0 {
 		t.Fatal("takeover reused an open chain or consulted KV for ownership")
+	}
+}
+
+// Stop two readers inside the engine lock. The third Current call is
+// the check after copying data, where the test can simulate a lost term.
+type readProbeKey struct{}
+type readProbe struct {
+	calls  int
+	change bool
+}
+type readDirectory struct {
+	testDirectory
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (d *readDirectory) Current(ctx context.Context) (Term, error) {
+	term := d.term
+	if p, ok := ctx.Value(readProbeKey{}).(*readProbe); ok {
+		p.calls++
+		switch p.calls {
+		case 2:
+			d.entered <- struct{}{}
+			<-d.release
+		case 3:
+			if p.change {
+				term.ConfigEpoch++
+			}
+		}
+	}
+	return term, nil
+}
+
+func TestConcurrentReadersCheckTermBeforeAndAfter(t *testing.T) {
+	d := &readDirectory{entered: make(chan struct{}, 2), release: make(chan struct{})}
+	n := openNode(t, newMemory(), Options{Authority: d})
+	put(t, n, "create", "a", "abc")
+	s, err := n.getSlot("test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type outcome struct {
+		r     Response
+		err   error
+		probe readProbe
+	}
+	results := make(chan outcome, 2)
+	for i := 0; i < 2; i++ {
+		go func(change bool) {
+			probe := readProbe{change: change}
+			ctx := context.WithValue(context.Background(), readProbeKey{}, &probe)
+			r, err := n.Execute(ctx, Request{Domain: "test", Op: "get", Keys: []string{"a"}})
+			results <- outcome{r, err, probe}
+		}(i == 1)
+	}
+	func() {
+		defer close(d.release)
+		for i := 0; i < 2; i++ {
+			select {
+			case <-d.entered:
+			case <-time.After(2 * time.Second):
+				t.Fatal("same-domain readers serialized")
+			}
+		}
+		if s.engine.mu.TryLock() {
+			s.engine.mu.Unlock()
+			t.Fatal("writer admitted during reads")
+		}
+		if !s.mu.TryLock() {
+			t.Fatal("reader retained slot through engine lookup")
+		}
+		s.mu.Unlock()
+	}()
+	for i := 0; i < 2; i++ {
+		got := <-results
+		if got.probe.calls != 3 {
+			t.Fatal("missing lease check", got)
+		}
+		if got.probe.change {
+			if !errors.Is(got.err, errStale) || got.r.Revision != 0 || len(got.r.Rows) != 0 {
+				t.Fatal("stale read returned data", got)
+			}
+		} else if got.err != nil || got.r.Revision != 1 || len(got.r.Rows) != 1 || string(got.r.Rows[0].Value) != "abc" {
+			t.Fatal(got)
+		}
 	}
 }

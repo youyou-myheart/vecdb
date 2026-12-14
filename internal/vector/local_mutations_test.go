@@ -248,3 +248,59 @@ func TestLocalMutationSplitOnlyDefiniteSizeRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestLocalCoalescingDemandAndBounds(t *testing.T) {
+	now := time.Now()
+	var c localCoalescer
+	if c.shouldWait(now, 0, 1, 10) || c.shouldWait(now, 1, 0, 0) || c.shouldWait(now, 0, 1, 10) {
+		t.Fatal("single producer should commit without a timer")
+	}
+	if !c.shouldWait(now, 5, 3, 30) || c.target != 8 {
+		t.Fatal("missed concurrent demand", c)
+	}
+	if c.shouldWait(now, 0, 8, 80) || c.shouldWait(now, 0, 2, mutationGroupBytes) ||
+		c.shouldWait(now.Add(localBatchIdle), 0, 1, 10) {
+		t.Fatal("full or idle queues should flush immediately")
+	}
+	if c.shouldWait(now, 32, 32, 4096) || c.target != mutationGroupRecords {
+		t.Fatal("batch target exceeded admission limit")
+	}
+	if c.shouldWait(now, 1, 0, 0) || c.target != 1 {
+		t.Fatal("stale pressure estimate retained after demand dropped")
+	}
+}
+
+func TestLocalFirstBatchPreservesFIFOAndReceipts(t *testing.T) {
+	r, db := newFakeRepo()
+	groups := &localMutationGroups{}
+	defer groups.close()
+	g, err := groups.group(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Schedule the drainer after all producers have been admitted.
+	zero, one := uint64(0), uint64(1)
+	first := Mutation{RequestID: "initial", Vector: []float64{1, 2}, ExpectedRevision: &zero}
+	second := Mutation{RequestID: "next", Vector: []float64{3, 4}, ExpectedRevision: &one}
+	var requests []*mutationRequest
+	for _, m := range []Mutation{first, second, first} {
+		q := preparedRequest(t, r, "same", m, false)
+		q.result = make(chan mutationResult, 1)
+		q.admitted = time.Now()
+		requests = append(requests, q)
+		g.bytes += q.size
+	}
+	g.queue = append([]*mutationRequest{}, requests...)
+	g.running = true
+	g.wg.Add(1)
+	g.drain(nil)
+	for i, q := range requests {
+		got := <-q.result
+		if got.err != nil || got.record.Revision != []uint64{1, 2, 1}[i] {
+			t.Fatal("coalesced mutation lost ordering or receipt", i, got)
+		}
+	}
+	if db.commits != 1 || g.running || g.bytes != 0 || len(g.queue) != 0 {
+		t.Fatal("first batch not committed and drained exactly once", db.commits)
+	}
+}

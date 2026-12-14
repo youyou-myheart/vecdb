@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/btree"
@@ -85,7 +86,7 @@ func newTree() *btree.BTreeG[item] {
 
 type engine struct {
 	term      Term
-	mu        sync.Mutex
+	mu        sync.RWMutex
 	domain    string
 	root      Root
 	live      map[uint64]bool // all segments and snapshot reachable from this epoch
@@ -97,7 +98,7 @@ type engine struct {
 	state     *btree.BTreeG[item]
 	version   uint64
 	receipts  *btree.BTreeG[receiptItem]
-	poisoned  bool
+	poisoned  atomic.Bool // monotonic, can reject an engine before taking mu
 	// One background checkpoint per domain. The immutable COW tree is read by
 	// its worker, while online writes modify the new tree. Deletes cannot revive
 	// an older value: the clone owns its old version; subsequent logs carry DEL.
@@ -248,7 +249,7 @@ func (n *Node) append(ctx context.Context, e *engine, f frame) error {
 		return err
 	}
 	if err = e.writer.Append(ctx, b); err != nil {
-		e.poisoned = true
+		e.poisoned.Store(true)
 		return err
 	}
 	e.bytes += uint64(len(b))
@@ -271,7 +272,7 @@ func (n *Node) rotate(ctx context.Context, e *engine) error {
 	}
 	w.finish(false)
 	if err = e.writer.Close(ctx); err != nil {
-		e.poisoned = true
+		e.poisoned.Store(true)
 		return err
 	}
 	_ = e.writer.Release(context.Background())
@@ -283,9 +284,18 @@ func (n *Node) rotate(ctx context.Context, e *engine) error {
 }
 
 func (n *Node) perform(ctx context.Context, e *engine, q Request) (result Response, resultErr error) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if e.poisoned {
+	// Readers share the immutable view for this revision, including the
+	// checks bracketing the copy. Apply, snapshot cloning, rotation and
+	// retirement still take the exclusive lock.
+	reading := q.Op == "read" || q.Op == "get" || q.Op == "window"
+	if reading {
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+	} else {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+	}
+	if e.poisoned.Load() {
 		return Response{}, errStale
 	}
 	if n.authority != nil {
@@ -302,7 +312,7 @@ func (n *Node) perform(ctx context.Context, e *engine, q Request) (result Respon
 		}()
 	}
 	out := Response{Revision: e.version}
-	if q.Op == "read" || q.Op == "get" || q.Op == "window" {
+	if reading {
 		if q.Expected && q.Revision != e.version {
 			return out, ErrConflict
 		}
@@ -406,7 +416,7 @@ func (n *Node) perform(ctx context.Context, e *engine, q Request) (result Respon
 		return out, err
 	}
 	if err = e.apply(f); err != nil {
-		e.poisoned = true
+		e.poisoned.Store(true)
 		return out, err
 	}
 	n.maybeCheckpoint(e)
