@@ -37,7 +37,7 @@ func (n *Node) Import(ctx context.Context, domain string, scan func(func(Row) er
 	if domain == "" || len(domain) > 4096 {
 		return errors.New("invalid import domain")
 	}
-	snap, _, err := n.initialized(ctx, domain, "checkpoint", frame{Kind: 1})
+	snap, _, err := n.initialized(ctx, Term{}, domain, "checkpoint", frame{Kind: 1})
 	if err != nil {
 		return err
 	}
@@ -92,7 +92,7 @@ func (n *Node) Import(ctx context.Context, domain string, scan func(func(Row) er
 	if err = snap.Close(ctx); err != nil {
 		return err
 	}
-	root, _, err := n.initialized(ctx, domain, "journal", frame{Kind: 1, Snapshot: snap.ID()})
+	root, _, err := n.initialized(ctx, Term{}, domain, "journal", frame{Kind: 1, Snapshot: snap.ID()})
 	if err != nil {
 		return err
 	}

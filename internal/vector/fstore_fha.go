@@ -28,15 +28,18 @@ type directoryOwner struct {
 }
 
 type directoryEntry struct {
-	Owner  directoryOwner
-	Domain string          `json:",omitempty"`
-	Root   *blobstate.Root `json:",omitempty"`
+	Owner      directoryOwner
+	Allocation string          `json:",omitempty"`
+	Forget     bool            `json:",omitempty"`
+	Domain     string          `json:",omitempty"`
+	Root       *blobstate.Root `json:",omitempty"`
 }
 
 type directoryImage struct {
 	Version int
 	Owner   directoryOwner
 	Roots   map[string]blobstate.Root
+	Pending map[string]map[string]struct{}
 }
 
 // Only the pinned FHA owner accesses image. A follower may use hint for
@@ -57,6 +60,28 @@ func validDirectoryRoot(r blobstate.Root) bool {
 func (f *directoryFSM) Apply(_ uint64, raw []byte) error {
 	var cmd directoryEntry
 	if json.Unmarshal(raw, &cmd) != nil || !validOwner(cmd.Owner) {
+		return blobstate.ErrCorrupt
+	}
+	if cmd.Allocation != "" {
+		if cmd.Root != nil || cmd.Owner != f.image.Owner || !validAllocation(cmd.Domain, cmd.Allocation) {
+			return blobstate.ErrCorrupt
+		}
+		entries := f.image.Pending[cmd.Domain]
+		if cmd.Forget {
+			delete(entries, cmd.Allocation)
+			if len(entries) == 0 {
+				delete(f.image.Pending, cmd.Domain)
+			}
+		} else {
+			if entries == nil {
+				entries = make(map[string]struct{})
+				f.image.Pending[cmd.Domain] = entries
+			}
+			entries[cmd.Allocation] = struct{}{}
+		}
+		return nil
+	}
+	if cmd.Forget {
 		return blobstate.ErrCorrupt
 	}
 	if cmd.Root == nil {
@@ -85,10 +110,22 @@ func (f *directoryFSM) Snapshot(_ uint64) ([]byte, error) {
 }
 
 func (f *directoryFSM) Restore(lsn uint64, raw []byte) error {
-	image := directoryImage{Version: 1, Roots: make(map[string]blobstate.Root)}
-	if lsn != 0 || len(raw) != 0 {
-		if json.Unmarshal(raw, &image) != nil || image.Version != 1 || image.Roots == nil || !validOwner(image.Owner) {
+	var image directoryImage
+	if lsn == 0 && len(raw) == 0 {
+		image = directoryImage{Version: 2, Roots: make(map[string]blobstate.Root), Pending: make(map[string]map[string]struct{})}
+	} else {
+		if json.Unmarshal(raw, &image) != nil || image.Version != 2 || image.Roots == nil || image.Pending == nil || !validOwner(image.Owner) {
 			return blobstate.ErrCorrupt
+		}
+		for domain, entries := range image.Pending {
+			if len(entries) == 0 {
+				return blobstate.ErrCorrupt
+			}
+			for name := range entries {
+				if !validAllocation(domain, name) {
+					return blobstate.ErrCorrupt
+				}
+			}
 		}
 		for key, root := range image.Roots {
 			if key == "" || len(key) > 4096 || !validDirectoryRoot(root) {
@@ -251,7 +288,7 @@ type fhaBinding struct {
 }
 
 func (d *fhaDirectory) bind(ctx context.Context, domain, instance string) ([]byte, error) {
-	raw, err := d.storage.Root(ctx, domain)
+	raw, err := retryJournalMeta(ctx, func() ([]byte, error) { return d.storage.Root(ctx, domain) })
 	if err != nil {
 		return nil, err
 	}
@@ -277,7 +314,8 @@ func (d *fhaDirectory) bind(ctx context.Context, domain, instance string) ([]byt
 		}
 	}
 	next, _ := json.Marshal(fhaBinding{Directory: instance, Previous: raw})
-	matched, err := d.storage.CAS(ctx, domain, raw, next, uuid.NewString())
+	token := uuid.NewString()
+	matched, err := retryJournalMeta(ctx, func() (bool, error) { return d.storage.CAS(ctx, domain, raw, next, token) })
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +346,7 @@ func (d *fhaDirectory) Root(ctx context.Context, term blobstate.Term, domain str
 	return d.bind(ctx, domain, owner.Instance)
 }
 
-// The only writers of a given domain are acquire (under slot.mu) and
+// The only writers of a given domain are the single recovery task and
 // checkpoint (under engine.mu). A term change fences both at admission.
 func (d *fhaDirectory) Publish(ctx context.Context, term blobstate.Term, domain string, previous, next []byte) (bool, error) {
 	var root blobstate.Root
@@ -325,4 +363,73 @@ func (d *fhaDirectory) Publish(ctx context.Context, term blobstate.Term, domain 
 	}
 	err = d.submit(ctx, directoryEntry{Owner: owner, Domain: domain, Root: &root})
 	return err == nil, err
+}
+
+// Only names minted by blobstate may become deletion candidates after replay.
+func validAllocation(domain, name string) bool {
+	if domain == "" || len(domain) > 4096 || len(name) > 128 {
+		return false
+	}
+	kind, id, ok := strings.Cut(name, "/")
+	if !ok {
+		return false
+	}
+	if kind != "checkpoint" && kind != "journal" {
+		if !strings.HasPrefix(id, "segment/") || !canonicalUUID(kind) {
+			return false
+		}
+		id = strings.TrimPrefix(id, "segment/")
+	}
+	return canonicalUUID(id)
+}
+
+func canonicalUUID(s string) bool {
+	id, err := uuid.Parse(s)
+	return err == nil && id.String() == s
+}
+
+type directoryAllocations struct {
+	d    *fhaDirectory
+	term blobstate.Term
+}
+
+func (d *fhaDirectory) Allocations(term blobstate.Term) blobstate.AllocationIndex {
+	return directoryAllocations{d, term}
+}
+
+func (a directoryAllocations) update(ctx context.Context, domain, name string, forget bool) error {
+	if !validAllocation(domain, name) {
+		return blobstate.ErrCorrupt
+	}
+	owner := *a.d.machine.hint.Load()
+	if a.term.Owner != a.d.options.NodeID || owner.Term != a.term {
+		return ErrFenced
+	}
+	return a.d.submit(ctx, directoryEntry{Owner: owner, Domain: domain, Allocation: name, Forget: forget})
+}
+func (a directoryAllocations) Stage(ctx context.Context, domain, name string) error {
+	return a.update(ctx, domain, name, false)
+}
+func (a directoryAllocations) Forget(ctx context.Context, domain, name string) error {
+	return a.update(ctx, domain, name, true)
+}
+func (a directoryAllocations) Pending(ctx context.Context, domain string) ([]string, error) {
+	// Copy names on the FSM owner. Blob lookup can block and runs outside it.
+	var names []string
+	_, err := a.d.group.Read(ctx, func() ([]byte, error) {
+		if a.term.Owner != a.d.options.NodeID || a.term != a.d.machine.image.Owner.Term {
+			return nil, ErrFenced
+		}
+		for name := range a.d.machine.image.Pending[domain] {
+			names = append(names, name)
+		}
+		return nil, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return names, nil
+}
+func (a directoryAllocations) LookupAllocation(ctx context.Context, name string) (uint64, error) {
+	return a.d.storage.LookupAllocation(ctx, name)
 }

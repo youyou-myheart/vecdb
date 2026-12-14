@@ -257,7 +257,7 @@ func (n *Node) append(ctx context.Context, e *engine, f frame) error {
 	return nil
 }
 func (n *Node) rotate(ctx context.Context, e *engine) error {
-	w, b, err := n.initialized(ctx, e.domain, e.root.Epoch+"/segment", frame{Kind: 1})
+	w, b, err := n.initialized(ctx, e.term, e.domain, e.root.Epoch+"/segment", frame{Kind: 1})
 	if err != nil {
 		return err
 	}
@@ -437,7 +437,7 @@ func parseRoot(raw []byte) (Root, error) {
 // An unpublished header has no user ACKs or incoming links. It is safe to
 // abandon it and allocate a different PG when a replica is unavailable. Once
 // linked, failures MUST go through closing/recovery, never this retry path.
-func (n *Node) initialized(ctx context.Context, domain, name string, h frame) (*candidate, []byte, error) {
+func (n *Node) initialized(ctx context.Context, term Term, domain, name string, h frame) (*candidate, []byte, error) {
 	raw, err := encode(h)
 	if err != nil {
 		return nil, nil, err
@@ -446,7 +446,7 @@ func (n *Node) initialized(ctx context.Context, domain, name string, h frame) (*
 		if err = ctx.Err(); err != nil {
 			return nil, nil, err
 		}
-		w, e := n.candidate(ctx, domain, name)
+		w, e := n.candidate(ctx, term, domain, name)
 		if e != nil {
 			return nil, nil, e
 		}

@@ -170,3 +170,68 @@ func TestConcurrentReadersCheckTermBeforeAndAfter(t *testing.T) {
 		}
 	}
 }
+
+type pausedDirectory struct {
+	testDirectory
+	entered, resume chan struct{}
+}
+
+func (d *pausedDirectory) Root(ctx context.Context, term Term, domain string) ([]byte, error) {
+	select {
+	case d.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-d.resume:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return d.testDirectory.Root(ctx, term, domain)
+}
+
+func TestOneRecoveryPerDomainWithIndependentWaiters(t *testing.T) {
+	d := &pausedDirectory{entered: make(chan struct{}, 1), resume: make(chan struct{})}
+	store := newMemory()
+	n := openNode(t, store, Options{Authority: d})
+	q := Request{Domain: "d", Op: "get", Keys: []string{"k"}}
+	invoke := func(ctx context.Context) <-chan error {
+		done := make(chan error, 1)
+		go func() { _, err := n.Execute(ctx, q); done <- err }()
+		return done
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := invoke(ctx)
+	select {
+	case <-d.entered:
+	case <-time.After(time.Second):
+		t.Fatal("recovery did not start")
+	}
+	var waiting []<-chan error
+	for i := 0; i < 12; i++ {
+		waiting = append(waiting, invoke(context.Background()))
+	}
+	cancel()
+	select {
+	case err := <-first:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("first waiter blocked on recovery IO")
+	}
+	short, stop := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer stop()
+	if err := <-invoke(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal(err)
+	}
+	close(d.resume)
+	for _, w := range waiting {
+		if err := <-w; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if store.next != 1 || store.cas != 0 {
+		t.Fatalf("created %d roots, KV CAS %d", store.next, store.cas)
+	}
+}

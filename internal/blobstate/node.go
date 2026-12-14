@@ -29,8 +29,9 @@ type Options struct {
 	SegmentBytes, CheckpointBytes uint64
 }
 type slot struct {
-	mu     sync.RWMutex
-	engine *engine
+	recovering *recovery
+	mu         sync.RWMutex
+	engine     *engine
 }
 type Node struct {
 	authority                     Authority
@@ -209,8 +210,8 @@ func (n *Node) Execute(ctx context.Context, q Request) (Response, error) {
 }
 
 func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []byte, old Root, term Term) error {
-	pending := n.pending(ctx, domain)
-	w, header, err := n.initialized(ctx, domain, "journal", frame{Kind: 1, Previous: old.Blob})
+	pending := n.pending(ctx, term, domain)
+	w, header, err := n.initialized(ctx, term, domain, "journal", frame{Kind: 1, Previous: old.Blob})
 	if err != nil {
 		return err
 	}

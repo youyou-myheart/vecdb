@@ -3,6 +3,7 @@
 Usage: fstore-onebox.py FSTORE_SOURCE FSTORE_BUILD TEST_BINARY ARTIFACT_DIR
 Build TEST_BINARY with: go test -tags=fstore -c ./internal/vector
 """
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import signal
@@ -144,6 +145,32 @@ def verify(root):
                             request('/v1/checkpoint',{},'POST')
                             if fha_enabled:
                                 fha_failover(process)
+                                fault = os.getenv('VECDB_FHA_FAILBACK_FAULT', '')
+                                if fault:
+                                    if fault not in ('step', 'kill'):
+                                        raise ValueError('expected step or kill')
+                                    # Interrupt FMeta while vecdb is fencing the previous
+                                    # owner. Every GET below is one HTTP attempt.
+                                    current = leaders()
+                                    time.sleep(1.7)
+                                    stopped = None
+                                    try:
+                                        if fault == 'step':
+                                            for shard in sorted(expected):
+                                                call('fha_cli', metas[current[shard]].address, 'step-down', shard)
+                                        else:
+                                            stopped = metas[current[min(expected)]]
+                                            stopped.stop(kill=True)
+                                        start = time.monotonic()
+                                        with ThreadPoolExecutor(max_workers=8) as pool:
+                                            reads = list(pool.map(request, ['/v1/records/a'] * 8))
+                                        assert all(r['vector'] == [1, 2] for r in reads), reads
+                                        print('PASS concurrent failback GETs', fault, len(reads),
+                                              round(time.monotonic() - start, 3), 's', flush=True)
+                                    finally:
+                                        if stopped:
+                                            stopped.start()
+                                    eventually(lambda: set(leaders()) == expected, 'FMeta recovery')
                         elif fha_enabled:
                             assert request('/v1/records/b')['vector'] == [3, 4]
                             assert request('/v1/records/c')['vector'] == [5, 6]

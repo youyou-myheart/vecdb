@@ -27,9 +27,8 @@ type fstoreJournalStorage struct {
 	block  int
 }
 
-// Each temporary key contains a single-use allocation name, never a business
-// value. Independent writes suffice: until the root or NEXT is durable the
-// marker has to survive, including a lost Create response.
+// In KV-root mode each temporary key holds a single-use candidate name.
+// In FHA mode the replicated directory owns these markers instead.
 func (s *fstoreJournalStorage) allocations(domain string) *fstore.Group {
 	sum := sha256.Sum256([]byte(domain))
 	return s.client.Group([]byte("vecdb-alloc-v1/" + hex.EncodeToString(sum[:])))
@@ -42,24 +41,25 @@ func (s *fstoreJournalStorage) Forget(ctx context.Context, domain, name string) 
 	_, err := s.allocations(domain).Write(ctx, uuid.NewString(), []fstore.Mutation{{Key: []byte(name), Delete: true}})
 	return err
 }
-func (s *fstoreJournalStorage) Pending(ctx context.Context, domain string) (map[string]uint64, error) {
+func (s *fstoreJournalStorage) Pending(ctx context.Context, domain string) ([]string, error) {
 	rows, err := s.allocations(domain).ScanAll(ctx, fstore.ScanOptions{Limit: 128})
 	if err != nil {
 		return nil, err
 	}
-	pending := make(map[string]uint64, len(rows))
+	names := make([]string, 0, len(rows))
 	for _, row := range rows {
-		name := string(row.Key)
-		v, err := s.client.Do(ctx, fstore.Request{Op: fstore.BlobGet, Key: []byte("vecdb-state/" + name)})
-		if missingFStore(err) {
-			continue
-		} // Create may still be in flight
-		if err != nil {
-			return nil, err
-		}
-		pending[name] = v.SeqID
+		names = append(names, string(row.Key))
 	}
-	return pending, nil
+	return names, nil
+}
+func (s *fstoreJournalStorage) LookupAllocation(ctx context.Context, name string) (uint64, error) {
+	v, err := retryJournalMeta(ctx, func() (fstore.Result, error) {
+		return s.client.Do(ctx, fstore.Request{Op: fstore.BlobGet, Key: []byte("vecdb-state/" + name)})
+	})
+	if missingFStore(err) {
+		return 0, nil
+	}
+	return v.SeqID, err
 }
 
 func (s *fstoreJournalStorage) Root(ctx context.Context, domain string) ([]byte, error) {
@@ -92,23 +92,54 @@ func (s *fstoreJournalStorage) CAS(ctx context.Context, domain string, old, next
 	v, err := s.client.Group([]byte(domain)).ConditionalWrite(ctx, id, checks, []fstore.Mutation{{Key: fstoreRootKey, Value: next}}, nil)
 	return v.Matched, err
 }
+
+// Election rejects arrive before execution (FMaster Status.NOT_LEADER).
+// Re-resolve through the SDK with bounded backoff. Never use this for a
+// journal append, or give an uncertain allocation a new name or request ID.
+func retryJournalMeta[T any](ctx context.Context, op func() (T, error)) (T, error) {
+	var zero T
+	delay := 20 * time.Millisecond
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return zero, err
+		}
+		value, err := op()
+		var remote *fstore.Error
+		if err == nil || attempt >= 16 || !errors.As(err, &remote) ||
+			remote.Category != fstore.Remote || remote.Code != 5 {
+			return value, err
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return zero, ctx.Err()
+		case <-timer.C:
+		}
+		delay = min(2*delay, 250*time.Millisecond)
+	}
+}
+
 func (s *fstoreJournalStorage) Create(ctx context.Context, name string) (blobstate.Writer, error) {
 	signature := sha256.Sum256([]byte(name))
-	w, err := s.client.CreateBlob(ctx, "vecdb-state/"+name, hex.EncodeToString(signature[:]))
+	requestID := hex.EncodeToString(signature[:])
+	w, err := retryJournalMeta(ctx, func() (*fstore.BlobWriter, error) {
+		return s.client.CreateBlob(ctx, "vecdb-state/"+name, requestID)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return &fstoreJournalWriter{storage: s, writer: w}, nil
 }
 func (s *fstoreJournalStorage) Seal(ctx context.Context, id uint64) (io.ReadCloser, error) {
-	v, err := s.client.FinalizeBlob(ctx, id)
+	v, err := retryJournalMeta(ctx, func() (fstore.Result, error) { return s.client.FinalizeBlob(ctx, id) })
 	if err != nil {
 		return nil, err
 	}
 	if !v.Finalized || v.FreezePending {
 		return nil, errors.New("journal Blob closing has not fenced every extent")
 	}
-	chunks, err := s.client.ListBlobChunks(ctx, id)
+	chunks, err := retryJournalMeta(ctx, func() ([]fstore.Entry, error) { return s.client.ListBlobChunks(ctx, id) })
 	if err != nil {
 		return nil, err
 	}

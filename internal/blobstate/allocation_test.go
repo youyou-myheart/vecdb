@@ -29,7 +29,23 @@ func (s *stagedStorage) Forget(_ context.Context, domain, name string) error {
 	delete(s.allocations, name)
 	return nil
 }
-func (s *stagedStorage) Pending(context.Context, string) (map[string]uint64, error) {
+func (s *stagedStorage) Pending(context.Context, string) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var names []string
+	for name := range s.allocations {
+		names = append(names, name)
+	}
+	return names, nil
+}
+
+func (s *stagedStorage) LookupAllocation(_ context.Context, name string) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.allocations[name], nil
+}
+
+func (s *stagedStorage) allocatedIDs() map[string]uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := map[string]uint64{}
@@ -38,7 +54,7 @@ func (s *stagedStorage) Pending(context.Context, string) (map[string]uint64, err
 			v[k] = id
 		}
 	}
-	return v, nil
+	return v
 }
 func (s *stagedStorage) Create(ctx context.Context, name string) (Writer, error) {
 	w, err := s.memoryStorage.Create(ctx, name)
@@ -87,7 +103,7 @@ func TestLostCheckpointReplyReconcilesCandidates(t *testing.T) {
 			if s.seals != 0 {
 				t.Fatal("checkpoint re-read historical log segments")
 			}
-			ids, _ := s.Pending(context.Background(), "test")
+			ids := s.allocatedIDs()
 			if len(ids) != 2 {
 				t.Fatal("ambiguous snapshot and root must remain staged", ids)
 			}
@@ -105,7 +121,7 @@ func TestLostCheckpointReplyReconcilesCandidates(t *testing.T) {
 			}
 			until := time.Now().Add(time.Second)
 			for {
-				left, _ := s.Pending(context.Background(), "test")
+				left := s.allocatedIDs()
 				if len(left) == 0 {
 					break
 				}
@@ -209,5 +225,68 @@ func TestRecoveryRejectsLiveGarbageBeforeDelete(t *testing.T) {
 	}
 	if s.blobs[h.Snapshot] == nil {
 		t.Fatal("referenced snapshot deleted on failed recovery")
+	}
+}
+
+type gatedLookup struct {
+	*stagedStorage
+	entered, resume chan struct{}
+}
+
+func (s *gatedLookup) LookupAllocation(ctx context.Context, name string) (uint64, error) {
+	select {
+	case s.entered <- struct{}{}:
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return 0, ctx.Err()
+	case <-s.resume:
+		return s.stagedStorage.LookupAllocation(ctx, name)
+	}
+}
+
+func TestSweepDoesNotBlockRecoveryOrForgetUnknownCreates(t *testing.T) {
+	s := &gatedLookup{stagedStorage: &stagedStorage{memoryStorage: newMemory(), allocations: map[string]uint64{"in-flight": 0, "orphan": 1}},
+		entered: make(chan struct{}, 1), resume: make(chan struct{})}
+	s.next = 1
+	s.blobs[1] = &memoryBlob{}
+	n, err := Open(s, Options{Authority: new(testDirectory)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer n.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	q := Request{Domain: "d", Op: "get", Keys: []string{"k"}}
+	if _, err := n.Execute(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-s.entered:
+	case <-ctx.Done():
+		t.Fatal("lookup did not run")
+	}
+	if _, err := n.Execute(ctx, q); err != nil {
+		t.Fatal(err)
+	}
+	close(s.resume)
+	for {
+		s.mu.Lock()
+		_, wait := s.allocations["in-flight"]
+		_, orphan := s.allocations["orphan"]
+		gone := s.blobs[1] == nil
+		s.mu.Unlock()
+		if !wait {
+			t.Fatal("lost intent while Create could be in flight")
+		}
+		if !orphan && gone {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("orphan not removed")
+		case <-time.After(time.Millisecond):
+		}
 	}
 }

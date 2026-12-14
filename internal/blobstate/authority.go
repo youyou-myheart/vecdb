@@ -95,57 +95,84 @@ func (n *Node) managed(ctx context.Context, q Request, forwarded bool) (Response
 	}
 }
 
-// Recover each domain on first access in each term, even when this process
-// was also leader in the previous term. Serialize admission with recovery.
+// Only recovery is shared. Each caller performs its own operation under the
+// engine lock and checks its own term and deadline. Never hold slot.mu over IO.
+type recovery struct {
+	term Term
+	done chan struct{}
+	err  error
+}
+
 func (n *Node) local(ctx context.Context, q Request, term Term, forwarded bool) (Response, error) {
 	s, err := n.getSlot(q.Domain)
 	if err != nil {
 		return Response{}, err
 	}
-	// Never hold the slot while waiting for a busy journal. The term is
-	// immutable, poisoning is final, and perform rechecks under the engine
-	// lock before accessing any data. Recovery still has exclusive admission.
-	if forwarded {
-		if !s.mu.TryRLock() {
-			return Response{}, errRecovering
-		}
-	} else {
-		s.mu.RLock()
-	}
-	e := s.engine
-	s.mu.RUnlock()
-	if e != nil && e.term == term && !e.poisoned.Load() {
-		return n.perform(ctx, e, q)
-	}
-	if forwarded {
-		if !s.mu.TryLock() {
-			return Response{}, errRecovering
-		}
-	} else {
-		s.mu.Lock()
-	}
-	e = s.engine
-	if e == nil || e.term != term || e.poisoned.Load() {
-		// A delayed request may have observed a different term before
-		// another goroutine recovered the slot.
-		if err := n.checkTerm(ctx, term); err != nil {
-			s.mu.Unlock()
+	for {
+		if err := ctx.Err(); err != nil {
 			return Response{}, err
 		}
-		raw, err := n.root(ctx, term, q.Domain)
+		s.mu.RLock()
+		e, r := s.engine, s.recovering
+		s.mu.RUnlock()
+		if r == nil && e != nil && e.term == term && !e.poisoned.Load() {
+			return n.perform(ctx, e, q)
+		}
+		if r == nil {
+			s.mu.Lock()
+			if s.recovering != nil || e != s.engine {
+				s.mu.Unlock()
+				continue
+			}
+			if err := n.enter(); err != nil {
+				s.mu.Unlock()
+				return Response{}, err
+			}
+			r = &recovery{term: term, done: make(chan struct{})}
+			s.recovering = r
+			s.mu.Unlock()
+			go n.recoverSlot(q.Domain, s, e, r)
+		} else if forwarded {
+			// A peer can retry without blocking a forwarding chain.
+			return Response{}, errRecovering
+		}
+		select {
+		case <-ctx.Done():
+			return Response{}, ctx.Err()
+		case <-n.ctx.Done():
+			return Response{}, ErrClosed
+		case <-r.done:
+			if r.term == term && r.err != nil {
+				return Response{}, r.err
+			}
+		}
+	}
+}
+
+func (n *Node) recoverSlot(domain string, s *slot, old *engine, r *recovery) {
+	defer n.wg.Done()
+	// Recovery belongs to the node. Losing the first caller must not cancel
+	// publication midway or force all other readers to allocate a new root.
+	ctx := n.ctx
+	next := &slot{engine: old}
+	err := n.checkTerm(ctx, r.term)
+	if err == nil {
+		var raw []byte
+		raw, err = n.root(ctx, r.term, domain)
 		if err == nil {
 			var previous Root
 			previous, err = parseRoot(raw)
 			if err == nil {
-				err = n.acquire(ctx, q.Domain, s, raw, previous, term)
+				err = n.acquire(ctx, domain, next, raw, previous, r.term)
 			}
 		}
-		if err != nil {
-			s.mu.Unlock()
-			return Response{}, err
-		}
-		e = s.engine
 	}
+	s.mu.Lock()
+	if err == nil {
+		s.engine = next.engine
+	}
+	r.err = err
+	s.recovering = nil
+	close(r.done)
 	s.mu.Unlock()
-	return n.perform(ctx, e, q)
 }

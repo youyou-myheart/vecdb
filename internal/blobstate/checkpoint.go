@@ -70,7 +70,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	tree := e.state.Clone()
 	receipts := e.receipts.Clone()
 	e.mu.Unlock()
-	w, err := n.candidate(ctx, e.domain, "checkpoint")
+	w, err := n.candidate(ctx, e.term, e.domain, "checkpoint")
 	if err != nil {
 		return err
 	}
@@ -159,7 +159,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	// Prepare the new root outside the online append lock. All post-cut
 	// segments remain reachable from cut, including rotations during this I/O.
 	headerFrame := frame{Kind: 1, Previous: cut, PreviousOffset: cutOffset, Snapshot: w.ID(), Garbage: garbage}
-	next, header, err := n.initialized(ctx, e.domain, "journal", headerFrame)
+	next, header, err := n.initialized(ctx, e.term, e.domain, "journal", headerFrame)
 	if err != nil {
 		return err
 	}
@@ -332,8 +332,11 @@ func (n *Node) Checkpoint(ctx context.Context, domain string) error {
 		return err
 	}
 	s.mu.Lock()
-	e := s.engine
+	e, recovering := s.engine, s.recovering
 	s.mu.Unlock()
+	if recovering != nil {
+		return errRecovering
+	}
 	if e == nil {
 		return errors.New("checkpoint requires a local active writer")
 	}
