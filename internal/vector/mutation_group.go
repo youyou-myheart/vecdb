@@ -28,23 +28,24 @@ type mutationRequest struct {
 }
 
 type mutationGroup struct {
-	proofs    graphCommitProofs
-	lease     *appendLease
-	rawWriter *rawShardWriter
-	rawCtx    context.Context
-	rawStop   context.CancelFunc
-	ctx       context.Context
-	repo      *Repository
-	metrics   *pipelineMetrics
-	partition string
-	onCommit  func()
-	mu        sync.Mutex
-	queue     []*mutationRequest
-	bytes     int
-	running   bool
-	closed    bool
-	changed   chan struct{}
-	wg        sync.WaitGroup
+	proofs        graphCommitProofs
+	lease         *appendLease
+	rawWriter     *rawShardWriter
+	rawCtx        context.Context
+	rawStop       context.CancelFunc
+	ctx           context.Context
+	repo          *Repository
+	metrics       *pipelineMetrics
+	partition     string
+	onCommit      func()
+	splitRejected func(error) bool
+	mu            sync.Mutex
+	queue         []*mutationRequest
+	bytes         int
+	running       bool
+	closed        bool
+	changed       chan struct{}
+	wg            sync.WaitGroup
 
 	dispatchWake chan<- struct{} // immutable after publishing this owner
 }
@@ -178,7 +179,7 @@ func (b *mutationGroup) drain(batch []*mutationRequest) {
 		// retrying the same request ID, just like an ordinary mutation.
 		ctx, cancel := context.WithTimeout(b.ctx, 10*time.Second)
 		measure := b.metrics.track("data_group_commit", b.partition)
-		results, err := b.repo.appendGroup(ctx, active, b.lease)
+		results, err := b.appendBatch(ctx, active)
 		measure(&err)
 		cancel()
 		b.metrics.observeBatch("data_commit", b.partition, len(active), err)
@@ -190,6 +191,29 @@ func (b *mutationGroup) drain(batch []*mutationRequest) {
 			b.onCommit()
 		}
 	}
+}
+
+func (b *mutationGroup) appendBatch(ctx context.Context, batch []*mutationRequest) ([]mutationResult, error) {
+	results, err := b.repo.appendGroup(ctx, batch, b.lease)
+	if err == nil || len(batch) == 1 || b.splitRejected == nil || !b.splitRejected(err) {
+		return results, err
+	}
+	// An aggregate of independently atomic requests can exceed FMeta's RPC or
+	// configured LogChunk capacity even when each request fits. The server has
+	// explicitly rejected it before propose, so retry smaller ordered groups.
+	// Unknown commits must never take this path.
+	mid := len(batch) / 2
+	left, err := b.appendBatch(ctx, batch[:mid])
+	copy(results, left)
+	if err != nil {
+		for n := mid; n < len(results); n++ {
+			results[n] = mutationResult{err: err}
+		}
+		return results, err
+	}
+	right, err := b.appendBatch(ctx, batch[mid:])
+	copy(results[mid:], right)
+	return results, err
 }
 
 func (b *mutationGroup) takeBatch() []*mutationRequest {
@@ -213,7 +237,7 @@ func (r *Repository) appendGroup(ctx context.Context, batch []*mutationRequest, 
 	}
 	for attempt := 0; ; attempt++ {
 		results, err := r.mutateGroupOnce(ctx, batch, lease)
-		if !tikverr.IsErrWriteConflict(errors.Unwrap(err)) || attempt >= 15 {
+		if !tikverr.IsErrWriteConflict(err) || attempt >= 15 {
 			return results, err
 		}
 		if !waitIndexRetry(ctx, time.Duration(min(attempt+1, 10))*time.Millisecond) {

@@ -53,6 +53,7 @@ type Repository struct {
 	beginTxn         func() (transactionAPI, error)
 	scanLimit        int
 	closeBackend     func() error
+	localMutations   *localMutationGroups
 	// FStore uses epoch/CAS fencing on every operation, not PD timestamp leases.
 	transactionalFencing bool
 }
@@ -221,10 +222,17 @@ func (r *Repository) Get(ctx context.Context, id string) (Record, error) {
 	return readRecord(ctx, tx, r.key("record", id))
 }
 func (r *Repository) Mutate(ctx context.Context, id string, m Mutation, deleted bool) (Record, error) {
+	if r.localMutations != nil {
+		group, err := r.localMutations.group(r)
+		if err != nil {
+			return Record{}, err
+		}
+		return group.mutate(ctx, id, m, deleted)
+	}
 	for attempt := 0; ; attempt++ {
 		rec, err := r.mutateOnce(ctx, id, m, deleted)
 		// Only a definite write conflict is retried. Unknown commits retain the request ID contract.
-		if !tikverr.IsErrWriteConflict(errors.Unwrap(err)) || attempt >= 15 {
+		if !tikverr.IsErrWriteConflict(err) || attempt >= 15 {
 			return rec, err
 		}
 		timer := time.NewTimer(time.Duration(min(attempt+1, 10)) * time.Millisecond)
@@ -284,6 +292,9 @@ func (r *Repository) mutateOnce(ctx context.Context, id string, m Mutation, dele
 		return rec, err
 	}
 	if err = tx.Commit(ctx); err != nil {
+		if tikverr.IsErrWriteConflict(err) {
+			return Record{}, err // Definite rejection; no unknown commit to resolve.
+		}
 		return Record{}, fmt.Errorf("commit not confirmed; retry same request_id: %w", err)
 	}
 	return rec, nil

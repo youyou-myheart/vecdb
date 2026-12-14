@@ -102,7 +102,10 @@ func (l *appendLease) commit(ctx context.Context, tx transactionAPI, prefetched 
 		}
 	}
 	if err := commit(ctx); err != nil {
-		if l != nil && !tikverr.IsErrWriteConflict(err) {
+		if tikverr.IsErrWriteConflict(err) {
+			return err // The transaction was rejected, not ambiguously committed.
+		}
+		if l != nil {
 			l.StepDown()
 			l.uncertain.Store(true)
 		}

@@ -77,6 +77,7 @@ func main() {
 		repo, objects, e = vector.OpenFStore(vector.FStoreOptions{
 			Master: os.Getenv("FSTORE_MASTER"), Pool: os.Getenv("FSTORE_POOL"),
 			Bucket: env("FSTORE_BUCKET", "vector-index-poc"), WriteBlockBytes: block,
+			JournalListen: os.Getenv("FSTORE_JOURNAL_LISTEN"), JournalAdvertise: os.Getenv("FSTORE_JOURNAL_ADVERTISE"),
 		}, env("NAMESPACE", "demo/default"), dim)
 	default:
 		log.Fatal("STORAGE_BACKEND must be tikv or fstore")

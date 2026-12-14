@@ -87,8 +87,13 @@ type graphFixture struct {
 
 func newGraphFixture(t testing.TB) *graphFixture {
 	t.Helper()
-	ctx := context.Background()
 	r, db := newFakeRepo()
+	return newGraphFixtureWithStorage(t, r, db, partitionObjects())
+}
+
+func newGraphFixtureWithStorage(t testing.TB, r *Repository, db *fakeDB, objects *Objects) *graphFixture {
+	t.Helper()
+	ctx := context.Background()
 	c := &Coordinator{root: r, ttl: 60000}
 	layout, _ := newLayout(1)
 	master := ClusterNode{ID: "m", Session: "m", URL: "http://m", Roles: []string{RoleMaster}}
@@ -108,7 +113,6 @@ func newGraphFixture(t testing.TB) *graphFixture {
 	if e = c.ScheduleReplicas(ctx, lease, layout, nodes, 2); e != nil {
 		t.Fatal(e)
 	}
-	objects := partitionObjects()
 	services := []*Service{}
 	for _, n := range nodes {
 		owner, err := c.Acquire(ctx, replicaID("index-0000", n), n)

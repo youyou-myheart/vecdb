@@ -10,6 +10,7 @@ import (
 
 	pb "example.com/vector-storage/api/vectorstore/v1"
 	"example.com/vector-storage/internal/vector"
+	tikverr "github.com/tikv/client-go/v2/error"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
@@ -95,6 +96,8 @@ func rpcError(err error) error {
 	case errors.Is(err, vector.ErrNotFound):
 		return status.Error(codes.NotFound, err.Error())
 	case errors.Is(err, vector.ErrConflict):
+		return status.Error(codes.Aborted, err.Error())
+	case tikverr.IsErrWriteConflict(err):
 		return status.Error(codes.Aborted, err.Error())
 	case errors.Is(err, vector.ErrInvalidList):
 		return status.Error(codes.InvalidArgument, err.Error())

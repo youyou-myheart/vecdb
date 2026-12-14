@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"example.com/vector-storage/internal/blobstate"
 	"github.com/google/uuid"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	tikverr "github.com/tikv/client-go/v2/error"
@@ -21,15 +22,14 @@ import (
 
 var ErrCrossRoute = errors.New("FStore transaction crosses route groups")
 
-// Private adapter key, outside every vecdb user range. ALL writes to these
-// private route groups must go through this adapter. The CAS stamp protects
-// absent keys and range phantoms as well as point reads, without distributed 2PC.
+// Legacy stamp is read only to detect incompatible KV-format namespaces.
 var fstoreStamp = []byte("\x00vecdb/transaction-v1")
 
 type fstoreBackend struct {
 	client  *fstore.Client
 	prefix  string
 	objects *fstoreBlobs
+	journal *blobstate.Node
 }
 
 func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, *Objects, error) {
@@ -47,18 +47,27 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 		return nil, nil, err
 	}
 	b := &fstoreBackend{client: c, prefix: "vector-v0/" + hex.EncodeToString([]byte(namespace)) + "/"}
-	b.objects = newFStoreBlobs(c, o.Bucket, o.WriteBlockBytes)
-	r := &Repository{Prefix: b.prefix, Dimension: dimension, transactionalFencing: true}
+	b.journal, err = blobstate.Open(&fstoreJournalStorage{client: c, block: o.WriteBlockBytes}, blobstate.Options{Listen: o.JournalListen, Advertise: o.JournalAdvertise, SegmentBytes: o.JournalSegmentBytes, CheckpointBytes: o.JournalCheckpointBytes})
+	if err != nil {
+		c.Close()
+		return nil, nil, err
+	}
+	b.objects = newFStoreBlobs(c, o.Bucket, o.WriteBlockBytes, b.journal)
+	writes := &localMutationGroups{splitRejected: fstoreBatchTooLarge}
+	r := &Repository{Prefix: b.prefix, Dimension: dimension, transactionalFencing: true, localMutations: writes}
 	r.beginTxn = func() (transactionAPI, error) {
 		// Physical time is ONLY a takeover/GC scheduling hint on this backend.
-		// Authority is checked through CAS epochs on every operation. No PD TSO,
+		// Authority is checked through the durable journal root and in-memory epochs. No PD TSO,
 		// commit-TS upper bound, or cached clock-based read lease is advertised.
 		return &fstoreTransaction{backend: b, ts: uint64(time.Now().UnixMilli()) << 18,
 			pending: make(map[string]*[]byte), ctx: context.Background(), requestID: uuid.NewString()}, nil
 	}
 	var closeOnce sync.Once
 	var closeErr error
-	r.closeBackend = func() error { closeOnce.Do(func() { b.objects.close(); closeErr = c.Close() }); return closeErr }
+	r.closeBackend = func() error {
+		closeOnce.Do(func() { writes.close(); b.objects.close(); _ = b.journal.Close(); closeErr = c.Close() })
+		return closeErr
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	if err = r.ensureSchema(ctx); err != nil {
@@ -86,11 +95,21 @@ func (b *fstoreBackend) domain(key []byte) (string, error) {
 }
 
 func fstoreConflict(err error) error {
+	if errors.Is(err, blobstate.ErrConflict) {
+		return transactionConflict()
+	}
 	var fe *fstore.Error
 	if errors.As(err, &fe) && fe.Category == 3 && fe.Code == 3 {
 		return transactionConflict()
 	}
 	return err
+}
+
+func fstoreBatchTooLarge(err error) bool {
+	var remote *fstore.Error
+	return errors.As(err, &remote) && remote.Category == fstore.Remote && remote.Code == 1 &&
+		(strings.Contains(remote.Message, "FSM command exceeds configured LogChunk capacity") ||
+			strings.Contains(remote.Message, "conditional batch requires request_id, compares and bounded payload"))
 }
 func transactionConflict() error {
 	return fmt.Errorf("FStore transaction revision changed: %w", tikverr.NewErrWriteConflictWithArgs(0, 0, 0, nil, kvrpcpb.WriteConflict_Optimistic))
@@ -98,11 +117,9 @@ func transactionConflict() error {
 
 type fstoreTransaction struct {
 	backend      *fstoreBackend
-	group        *fstore.Group
+	group        *fstoreJournalGroup
 	domain       string
 	ts, revision uint64
-	stamp        []byte
-	stampExists  bool
 	pending      map[string]*[]byte
 	ctx          context.Context
 	requestID    string
@@ -134,16 +151,13 @@ func (t *fstoreTransaction) selectGroup(ctx context.Context, key []byte) error {
 		}
 		return nil
 	}
-	g := t.backend.client.Group([]byte("vecdb-txn-v1/" + domain))
+	g := &fstoreJournalGroup{node: t.backend.journal, client: t.backend.client, domain: "vecdb-txn-v1/" + domain}
 	v, err := g.Do(ctx, fstore.Request{Op: fstore.Scan, Start: fstoreStamp, End: append(bytes.Clone(fstoreStamp), 0), Limit: 1})
 	if err != nil {
 		return fstoreConflict(err)
 	}
 	t.group, t.domain, t.revision, t.ctx = g, domain, v.GroupRevision, ctx
-	if len(v.Entries) > 0 {
-		t.stampExists = true
-		t.stamp = bytes.Clone(v.Entries[0].Value)
-	}
+
 	return nil
 }
 func (t *fstoreTransaction) scan(ctx context.Context, start, end, cursor []byte, limit uint32, reverse bool) (fstore.Result, error) {
@@ -226,8 +240,8 @@ func (t *fstoreTransaction) Commit(ctx context.Context) error {
 		t.closed = true
 		return nil
 	}
-	// FMeta reserves entries for its own coordination metadata. Never split a
-	// transaction to fit the RPC limit: splitting would destroy atomicity.
+	// Retain the bounded application batch contract. One Blob frame may span
+	// many Append calls, but never apply a partial business batch.
 	if len(t.pending) > 4088 {
 		return errors.New("FStore transaction exceeds 4088 user mutations")
 	}
@@ -237,9 +251,7 @@ func (t *fstoreTransaction) Commit(ctx context.Context) error {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		q := fstore.Request{Op: fstore.ConditionalWrite, RequestID: t.requestID,
-			Compares: []fstore.Compare{{Key: fstoreStamp, Exists: &t.stampExists, Value: t.stamp, CompareValue: t.stampExists}}}
-		q.Mutations = append(q.Mutations, fstore.Mutation{Key: fstoreStamp, Value: []byte(t.requestID)})
+		q := fstore.Request{Op: fstore.Write, RequestID: t.requestID, ExpectedRevision: true, Revision: t.revision}
 		for _, k := range keys {
 			p := t.pending[k]
 			m := fstore.Mutation{Key: []byte(k), Delete: p == nil}
@@ -357,4 +369,37 @@ func (t *fstoreTransaction) FirstKey(ctx context.Context, start, end []byte) ([]
 func (t *fstoreTransaction) LastKey(ctx context.Context, start, end []byte) ([]byte, error) {
 	k, _, e := t.edge(ctx, start, end, true)
 	return k, e
+}
+
+func (t *fstoreTransaction) BatchGet(ctx context.Context, keys [][]byte) (map[string][]byte, error) {
+	out := make(map[string][]byte, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	q := blobstate.Request{Op: "get", Expected: true}
+	for _, key := range keys {
+		if err := t.selectGroup(ctx, key); err != nil {
+			return nil, err
+		}
+		q.Keys = append(q.Keys, string(key))
+	}
+	q.Domain = t.group.domain
+	q.Revision = t.revision
+	r, err := t.backend.journal.Execute(ctx, q)
+	if err != nil {
+		return nil, fstoreConflict(err)
+	}
+	for _, row := range r.Rows {
+		out[row.Key] = row.Value
+	}
+	for _, key := range keys {
+		if value, ok := t.pending[string(key)]; ok {
+			if value == nil {
+				delete(out, string(key))
+			} else {
+				out[string(key)] = bytes.Clone(*value)
+			}
+		}
+	}
+	return out, nil
 }

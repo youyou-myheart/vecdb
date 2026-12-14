@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"example.com/vector-storage/internal/blobstate"
 	"github.com/google/uuid"
 	fstore "github.com/youyou-myheart/FStore/bindings/go"
 )
@@ -28,7 +29,7 @@ type fstoreObject struct {
 }
 type fstoreBlobs struct {
 	client  *fstore.Client
-	group   *fstore.Group
+	group   *fstoreJournalGroup
 	bucket  string
 	block   int
 	cancel  context.CancelFunc
@@ -37,9 +38,9 @@ type fstoreBlobs struct {
 	gcAfter []byte // owned by the collector goroutine
 }
 
-func newFStoreBlobs(c *fstore.Client, bucket string, block int) *fstoreBlobs {
+func newFStoreBlobs(c *fstore.Client, bucket string, block int, node *blobstate.Node) *fstoreBlobs {
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &fstoreBlobs{client: c, group: c.Group([]byte("vecdb-objects-v1/" + bucket)), bucket: bucket, block: block, cancel: cancel, done: make(chan struct{})}
+	b := &fstoreBlobs{client: c, group: &fstoreJournalGroup{node: node, client: c, domain: "vecdb-objects-v1/" + bucket}, bucket: bucket, block: block, cancel: cancel, done: make(chan struct{})}
 	go func() {
 		defer close(b.done)
 		timer := time.NewTicker(time.Second)

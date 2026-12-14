@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -451,6 +452,135 @@ func TestFStoreProcessRestart(t *testing.T) {
 		var obj fstoreObject
 		if e = json.Unmarshal(entry.Value, &obj); e != nil || obj.State != "deleting" {
 			t.Fatal(obj, e)
+		}
+	}
+}
+
+func TestFStoreOrdinaryMutationsConcurrentWAL(t *testing.T) {
+	r, _ := openTestFStore(t, "ordinary-group/"+uuid.NewString())
+	ctx := context.Background()
+	const writers = 16
+	const perWriter = 8
+	var wg sync.WaitGroup
+	errorsOut := make(chan error, writers)
+	for worker := 0; worker < writers; worker++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			for i := 0; i < perWriter; i++ {
+				id := fmt.Sprintf("%d-%d", worker, i)
+				rec, err := r.Mutate(ctx, id, Mutation{RequestID: id, Vector: []float64{float64(worker), float64(i)}}, false)
+				if err != nil {
+					errorsOut <- err
+					return
+				}
+				if rec.Revision != 1 {
+					errorsOut <- fmt.Errorf("unexpected revision: %v", rec)
+					return
+				}
+			}
+		}(worker)
+	}
+	wg.Wait()
+	close(errorsOut)
+	for err := range errorsOut {
+		t.Error(err)
+	}
+	if t.Failed() {
+		return
+	}
+	for worker := 0; worker < writers; worker++ {
+		for i := 0; i < perWriter; i++ {
+			rec, err := r.Get(ctx, fmt.Sprintf("%d-%d", worker, i))
+			if err != nil || len(rec.Vector) != 2 || rec.Vector[0] != float64(worker) || rec.Vector[1] != float64(i) || rec.Revision != 1 {
+				t.Fatal("acknowledged value mismatch", rec, err)
+			}
+		}
+	}
+	batch, err := r.ReadEvents(ctx, 0, 0, 256)
+	if err != nil || batch.Head != writers*perWriter || len(batch.Events) != writers*perWriter {
+		t.Fatal("WAL lost an acknowledged write", batch, err)
+	}
+	for i, event := range batch.Events {
+		if event.Sequence != uint64(i+1) {
+			t.Fatal("WAL hole", event)
+		}
+	}
+	results := make(chan Record, writers)
+	failures := make(chan error, writers)
+	for i := 0; i < writers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec, e := r.Mutate(ctx, "duplicate", Mutation{RequestID: "same", Vector: []float64{9, 7}}, false)
+			if e != nil {
+				failures <- e
+			} else {
+				results <- rec
+			}
+		}()
+	}
+	wg.Wait()
+	close(results)
+	close(failures)
+	for e := range failures {
+		t.Error(e)
+	}
+	for rec := range results {
+		if rec.Revision != 1 {
+			t.Error("duplicate request consumed another revision", rec)
+		}
+	}
+	batch, err = r.ReadEvents(ctx, 0, 0, 256)
+	if err != nil || batch.Head != writers*perWriter+1 {
+		t.Fatal("duplicate receipt consumed another LSN", batch, err)
+	}
+}
+
+func TestFStoreOrdinaryGroupCapacity(t *testing.T) {
+	r, _ := openTestFStore(t, "group-capacity/"+uuid.NewString())
+	ctx := context.Background()
+	group, err := r.localMutations.group(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var batch []*mutationRequest
+	const count = 12
+	for i := 0; i < count; i++ {
+		id := fmt.Sprint(i)
+		batch = append(batch, preparedRequest(t, r, id, Mutation{RequestID: id, Vector: []float64{float64(i), 2},
+			Payload: map[string]string{"large": strings.Repeat("x", 128<<10)}}, false))
+	}
+	// This batch exceeds both the old 4 MiB KV RPC limit and the onebox's
+	// 1 MiB FHA LogChunk. It must now commit as one Blob frame, not be sent
+	// to FMeta as business KV mutations or split into partial user commits.
+	if _, err = r.appendGroup(ctx, batch, nil); err != nil {
+		t.Fatal("Blob batch inherited metadata LogChunk limit", err)
+	}
+	results, err := group.appendBatch(ctx, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, result := range results {
+		if result.err != nil || result.record.Revision != 1 {
+			t.Fatal(result)
+		}
+		got, err := r.Get(ctx, fmt.Sprint(i))
+		if err != nil || got.Revision != 1 || got.Vector[0] != float64(i) || got.Payload["large"] != batch[i].mutation.Payload["large"] {
+			t.Fatal("Blob aggregate changed an acknowledged value", got.Revision, err)
+		}
+	}
+	events, err := r.ReadEvents(ctx, 0, 0, 16)
+	if err != nil || events.Head != count || len(events.Events) != count {
+		t.Fatal(events.Head, len(events.Events), err)
+	}
+	for _, native := range []*fstore.Error{
+		{Category: fstore.Transport, Code: 1, Message: "FSM command exceeds configured LogChunk capacity"},
+		{Category: fstore.Remote, Code: 3, Message: "FSM command exceeds configured LogChunk capacity"},
+		{Category: fstore.Remote, Code: 1, Message: "invalid unrelated request"},
+	} {
+		if fstoreBatchTooLarge(native) {
+			t.Fatal("unsafe aggregate replay classification", native)
 		}
 	}
 }

@@ -5,75 +5,52 @@
 API 保持不变，Go → CGO → `libfstore_c` → bRPC `baidu_std` 连接 FStore。
 默认构建仍使用 TiKV，FStore 通过 `-tags=fstore` 启用。
 
-## 事务边界：不需要跨 Shard 事务
+## Blob 日志与内存状态
 
-| 数据 | route_key 事务域 | 提交方式 |
+FStore 后端现在使用 [Blob 状态日志](blob-state.md)。普通数据 WAL、Collection WAL、
+Graph entry/payload、记录、业务幂等回执和 Catalog/GC 状态统一进入 Blob，随后 apply
+到有序内存状态。FMeta KV 只保存每个日志域的写入者和根 Blob 索引；正常写不再调用
+`ConditionalWriteKV`，不再把业务日志经 FHA 再写一遍。
+
+| 数据 | 隔离域 | 持久化方式 |
 | --- | --- | --- |
-| 普通 namespace 的 record、WAL、head、receipt、拓扑、owner/fence | 整个 namespace 一个组 | 单组条件原子批写 |
-| 多租户 Collection 的 WAL、head、receipt、routing、checkpoint | 每个 Collection UUID 一个组 | 单组条件原子批写 |
-| Tenant、Collection 名称目录、Collection GC 任务 | namespace 的 Catalog 组 | 单组条件原子批写 |
-| 不可变对象索引、上传/删除 intent、对象前缀删除屏障 | 每个 Bucket 一个组 | 单组 CAS；Blob 数据分阶段操作 |
-| `.vseg`、Checkpoint 内容 | 普通 Pool 的 Blob/Chunk | 写入 → Freeze/Finalize → 发布索引 |
+| 普通 namespace、Graph、Catalog、协调状态 | namespace | Blob mutation batch → 内存 apply |
+| 多租户 Collection 的 WAL、head、receipt、routing | Collection UUID | 独立 Blob 日志域 |
+| 对象索引、上传/删除 intent、前缀屏障 | Bucket | 独立 Blob 日志域 |
+| `.vseg`、业务 Checkpoint、日志状态 Checkpoint 正文 | 普通 Pool | 不可变 Blob |
+| 日志域的写入者 epoch、根 Blob、peer 地址 | 对应 FMeta route group | 仅选主/Checkpoint 换代时 CAS |
 
-不同 Collection 可以落在不同 FMeta Shard；同一个 Collection 内的 vecdb 分区
-不再对应不同的底层事务分片。事务访问第二个组会返回 `ErrCrossRoute`，并禁止
-后续 Commit，**不会把多组写入拆成多个部分成功的提交**。
+现有业务批次接口保留，用于内存版本校验和一次原子 apply；它不代表每次请求执行
+一个远程 KV 事务。每批最多 4088 个 mutation、32 MiB 编码；一个批次允许分成多个
+Blob Append，但只有完整记录写成功并 apply 才确认。跨域仍拒绝，不拆成部分成功。
 
-Catalog 与数据不需要一起原子提交。创建时先记录 Catalog，再建立数据布局；已有
-恢复逻辑可根据 Catalog 重建初始布局。删除时，Catalog 原子删除名称并记录独立于
-名称的 GC job，然后：
+每个域由一个 vecdb 写入者处理，其他进程通过内部 gRPC 转交请求。普通模式继续
+使用原有 mutationGroup 聚合积压请求（32 条、2 MiB），不等待凑批。读和分页校验
+同一内存版本；版本变化返回冲突，不能拼接新旧快照。`Last` 仍只看已提交视图。
 
-1. 在 Collection KV 组写永久删除标记，阻止旧进程继续发布 WAL/Checkpoint。
-2. 在对象组封闭 Collection 的对象前缀，阻止迟到上传；为已有对象记录 GC intent。
-3. 删除 Blob，物理回收交给 FStore；每批最多删除 256 个 Collection KV。
-4. 清理完成后删除 Catalog GC job。进程重启的 `CollectionManager.Load` 会继续任务。
+接管使用 KV CAS 安装新 epoch，然后从旧根开始关闭所有可达 Blob、恢复完整批次，
+最后才允许新主服务。新 segment 必须先在旧 segment 写入 NEXT 链接，才能接收
+业务数据。关闭 Blob 会持久化 closing 并禁止新分配 Chunk；旧进程不能绕过被封住
+的日志链继续确认写入。该隔离依靠存储关闭边界，不依赖跨机器时钟同步。
 
-名称复用会分配新 UUID，不影响旧 Collection 的清理。Catalog 删除检查持久化 UUID，
-旧缓存不能删除同名新 Collection。
+Append 失败可能已写入完整记录。当前 writer 会停止，恢复后用相同 request_id
+返回原结果，或重做未完整写入的记录。内部批次回执保留 24 小时，业务 request_id
+回执沿用业务自身的保留规则。完整记录校验和错误会中止恢复；仅封闭日志的未完整
+末尾记录可丢弃。普通 Blob 的全部副本成功要求及 Freeze quorum 均未降低。
 
-## 一致性与时钟
+Checkpoint 记录当前 Blob 帧边界偏移并取得 COW 状态和回执视图，后台流式写 Blob；期间新写
+更新新视图，删除在后续日志中保留 DELETE。Checkpoint 完成后安装新根，恢复入口
+变为 Checkpoint + 切点偏移之后的日志。仅此新根持久化后才回收旧前缀；GC 重试列表
+记录在新根 Blob。对象上传/删除、Catalog 删除仍使用原有可恢复 intent/墓碑流程，
+这些 intent 现在也写 Blob。
 
-适配器的私有 route group 内保存一个事务 stamp。每次提交都比较旧 stamp，并在同一
-`ConditionalWriteKV` 中更新 stamp 和全部用户 mutation。这既保护单 key CAS，也保护
-缺失 key、范围幻读和多 key 的读改写。所有写入必须通过适配器，不能使用原生 SDK
-直接写入 `vecdb-txn-v1/` 私有组。
+TiKV/PD 的时间戳、RawKV 和 packed WAL 特有捷径仍在此后端关闭。多租户
+CollectionManager 的业务内存索引仍要求单活动管理者；共享日志写入者并不自动使
+多个独立 Manager 的 ANN 缓存同步。
 
-每次 Scan 携带首次读取的 FStore group revision；分页、点读都校验相同版本。并发
-修改导致可重试的 write conflict，不返回拼接的新旧数据。迭代器每页 128 条，有
-read-your-writes；`Last/FirstKey/LastKey` 按原接口只看已持久化视图。
-
-这不是历史 MVCC。长扫描在繁忙 Collection 上可能频繁冲突，调用者应丢弃本轮结果
-并重新开始事务。每个批次最多 4088 个用户 mutation，并受 FMeta 条件写约 4 MiB
-编码大小限制；超限直接失败，不分拆原子事务。
-
-FStore 不提供 PD TSO。`StartTS` 中的物理时间仅用于超时调度和清理提示，不能证明
-写权限。此后端关闭本地时间租约读、缓存 owner 路由、TiKV RawKV、packed WAL 和
-commit-TS 上限优化。每次读检查当前 ownership；每次写检查并提交 fence/epoch。
-旧请求在新 owner 提交后不能通过 stamp/guard CAS。时钟偏差仍可能影响故障判断的
-及时性，但不允许旧 epoch 覆盖新 owner 的数据。
-
-传输错误可能是未知提交结果。对同一个事务对象重新 Commit 使用完全相同的
-request_id 和 batch；不能修改已提交过的事务。Repository 的用户 request_id receipt
-与数据一起提交。CollectionManager 的 WAL head 必须等于待提交 LSN-1；未知提交后
-不能盲目推进内存，需从持久化 WAL/receipt 恢复。多租户 CollectionManager 仍按单个
-活动进程管理内存索引；此适配不把多个独立 Manager 变成自动同步缓存的多写服务。
-
-## WAL、Blob 与回收
-
-本版事务 WAL 存在 **FStore KV**，由 FHA 日志持久化；没有把它改成可续写的用户
-Blob。WAL head、receipt 和记录仍可一次原子提交，因此不需要接管未关闭 Blob。
-索引段和快照使用不可变 Blob，内存用量按读写块限制，不会为了上传而再复制完整文件。
-
-Blob 上传先记录 intent，数据写完并 Finalize 确认长度后才发布 ready 索引；零字节
-对象只需要 KV 元数据。对象名称不可覆盖，同内容重试可以成功，不同内容返回冲突。
-删除先写逻辑 tombstone 与 GC intent，再请求 `DeleteBlob`；后台定期重试，重启仍能
-继续。创建结果未知时保留 intent，避免遗漏晚到的创建。失败上传与未发布对象仍可通过
-所属对象前缀清理。历史对象索引 tombstone 保留，数据文件遵循 FStore 的回收站策略。
-
-Checkpoint 先原子发布引用和 routing，再按持久化 Checkpoint LSN 每批清理 256 条
-WAL。中途崩溃只会留下多余 WAL，Load 会续清，避免一次 Checkpoint 删除数千条日志
-超过条件写上限。现有 graph object GC 仍使用原有退役流程；多租户 Manager 的旧
-Checkpoint 对象保留到所属 Collection 清理，不宣称新增了完整对象历史保留策略。
+**格式兼容性**：此版本默认使用新的 Blob 格式。发现旧 KV namespace/Bucket 会明确
+拒绝打开，不把它当空库，不删除旧数据。旧数据迁移需停写并完成离线导入；当前未提供
+自动迁移工具。新旧二进制不能混合访问同一私有 route group。原 TiKV 后端未改变。
 
 ## 构建与运行
 
@@ -92,6 +69,10 @@ export FSTORE_MASTER=127.0.0.1:8100
 export FSTORE_POOL=vecdb
 export FSTORE_BUCKET=vecdb-objects
 export FSTORE_WRITE_BLOCK_BYTES=65536
+# 多机部署必须给 peer 配置其他 vecdb 节点可访问的地址。
+# 默认 127.0.0.1:0 仅适合本机进程间联调。
+export FSTORE_JOURNAL_LISTEN=0.0.0.0:18191
+export FSTORE_JOURNAL_ADVERTISE=192.0.2.10:18191
 export DATA_BACKEND=txn
 export NAMESPACE=demo/default
 export DIMENSION=3
@@ -116,11 +97,12 @@ VECDB_FSTORE_SERVER_BINARY=/tmp/vector-server-fstore \
 
 onebox 使用 5 FServer、3 FMeta、1 FMaster、2 个用户 Shard，实际验证：CAS 竞争、
 范围幻读、分页冲突、两组落在不同 Shard、拒绝跨组部分提交、receipt、owner fencing、
+普通模式 16 并发写的连续 WAL / 不同数据读回 / 同 request_id 并发去重、
 0 字节与跨 Chunk 对象、不可变上传与前缀删除；复用 vecdb 多租户恢复测试验证在线
 Split、Checkpoint、WAL 尾部更新/删除、RBAC、幂等和查询一致性。随后在独立进程之间
 杀 FMeta Leader、停 FServer，验证恢复后继续写及重启续清 GC。提供 server binary 时，
 还通过 vecdb 自身 HTTP API 写入、Checkpoint、SIGKILL、重启后读取和搜索。
 
 这是可运行的后端适配，不是 TiKV 的所有语义与性能的等价替换。一个大 Collection
-仍受单 FMeta Shard 的容量和吞吐限制；长扫描冲突、内存 KV 容量及持续负载性能应在
+仍受其单日志写入者的 CPU、内存及 Blob 吞吐限制；长扫描冲突和持续负载性能应在
 实际数据规模下另行验收。
