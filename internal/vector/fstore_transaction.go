@@ -47,7 +47,13 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 		return nil, nil, err
 	}
 	b := &fstoreBackend{client: c, prefix: "vector-v0/" + hex.EncodeToString([]byte(namespace)) + "/"}
-	b.journal, err = blobstate.Open(&fstoreJournalStorage{client: c, block: o.WriteBlockBytes}, blobstate.Options{Listen: o.JournalListen, Advertise: o.JournalAdvertise, SegmentBytes: o.JournalSegmentBytes, CheckpointBytes: o.JournalCheckpointBytes})
+	storage := &fstoreJournalStorage{client: c, block: o.WriteBlockBytes}
+	authority, err := newJournalAuthority(o, storage)
+	if err != nil {
+		c.Close()
+		return nil, nil, err
+	}
+	b.journal, err = blobstate.Open(storage, blobstate.Options{Authority: authority, Listen: o.JournalListen, Advertise: o.JournalAdvertise, SegmentBytes: o.JournalSegmentBytes, CheckpointBytes: o.JournalCheckpointBytes})
 	if err != nil {
 		c.Close()
 		return nil, nil, err
@@ -65,7 +71,7 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 	var closeOnce sync.Once
 	var closeErr error
 	r.closeBackend = func() error {
-		closeOnce.Do(func() { writes.close(); b.objects.close(); _ = b.journal.Close(); closeErr = c.Close() })
+		closeOnce.Do(func() { writes.close(); b.objects.close(); closeErr = errors.Join(b.journal.Close(), c.Close()) })
 		return closeErr
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

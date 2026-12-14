@@ -188,7 +188,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	raw, _ := json.Marshal(r)
 	// An ambiguous result could have published both Blobs.
 	discard = false
-	matched, err := n.storage.CAS(ctx, e.domain, oldRaw, raw, uuid.NewString())
+	matched, err := n.publish(ctx, e.term, e.domain, oldRaw, raw)
 	if err != nil || !matched {
 		discard = err == nil
 		e.poisoned = true

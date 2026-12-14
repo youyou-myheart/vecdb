@@ -1,6 +1,8 @@
 # FStore 存储后端
 
-本适配基于 vecdb `c3bcc9b`，使用 FStore Go/C ABI SDK
+[FHA 选主模式](fstore-fha.md) 支持使用 FHA 复制日志写入者和 Blob 根目录，业务 WAL 继续写 Blob。以下介绍兼容的 KV 根模式。
+
+默认 FStore 构建使用 Go/C ABI SDK
 `v0.0.0-20261210032741-040f0b168085`。运行时不需要 TiKV、PD、S3；vecdb 对外
 API 保持不变，Go → CGO → `libfstore_c` → bRPC `baidu_std` 连接 FStore。
 默认构建仍使用 TiKV，FStore 通过 `-tags=fstore` 启用。

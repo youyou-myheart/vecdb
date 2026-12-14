@@ -23,6 +23,7 @@ var errStale = errors.New("Blob state writer changed")
 var errRecovering = errors.New("Blob state writer is recovering")
 
 type Options struct {
+	Authority                     Authority
 	Listen, Advertise             string
 	PeerTimeout                   time.Duration
 	SegmentBytes, CheckpointBytes uint64
@@ -32,6 +33,7 @@ type slot struct {
 	engine *engine
 }
 type Node struct {
+	authority                     Authority
 	storage                       Storage
 	id, address                   string
 	segmentBytes, checkpointBytes uint64
@@ -75,6 +77,14 @@ func Open(storage Storage, o Options) (*Node, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	n := &Node{storage: storage, id: uuid.NewString(), address: address, segmentBytes: o.SegmentBytes, checkpointBytes: o.CheckpointBytes, peerTimeout: o.PeerTimeout, slots: make(map[string]*slot), peers: make(map[string]*grpc.ClientConn), listener: l, ctx: ctx, cancel: cancel}
+	n.authority = o.Authority
+	if n.authority != nil {
+		if err := n.authority.Start(n.id, address); err != nil {
+			cancel()
+			l.Close()
+			return nil, err
+		}
+	}
 	n.server = grpc.NewServer(grpc.MaxRecvMsgSize(maxFrame+1024), grpc.MaxSendMsgSize(maxFrame+1024))
 	n.server.RegisterService(&grpc.ServiceDesc{ServiceName: "vecdb.blobstate.v1.Peer", HandlerType: (*peerService)(nil), Methods: []grpc.MethodDesc{{MethodName: "Execute", Handler: peerHandler}}}, n)
 	go n.server.Serve(l)
@@ -107,6 +117,9 @@ func (n *Node) Execute(ctx context.Context, q Request) (Response, error) {
 		return Response{}, err
 	}
 	defer n.wg.Done()
+	if n.authority != nil {
+		return n.managed(ctx, q, false)
+	}
 	if q.Domain == "" || len(q.Domain) > 4096 {
 		return Response{}, errors.New("invalid Blob state domain")
 	}
@@ -177,7 +190,7 @@ func (n *Node) Execute(ctx context.Context, q Request) (Response, error) {
 			continue
 		}
 		if err == nil {
-			err = n.acquire(ctx, q.Domain, s, raw, r)
+			err = n.acquire(ctx, q.Domain, s, raw, r, Term{})
 		}
 		e := s.engine
 		s.mu.Unlock()
@@ -195,7 +208,7 @@ func (n *Node) Execute(ctx context.Context, q Request) (Response, error) {
 	return Response{}, errStale
 }
 
-func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []byte, old Root) error {
+func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []byte, old Root, term Term) error {
 	pending := n.pending(ctx, domain)
 	w, header, err := n.initialized(ctx, domain, "journal", frame{Kind: 1, Previous: old.Blob})
 	if err != nil {
@@ -209,7 +222,7 @@ func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []b
 	}()
 	r := Root{Format: 1, Epoch: uuid.NewString(), Owner: n.id, Address: n.address, Blob: w.ID()}
 	raw, _ := json.Marshal(r)
-	matched, err := n.storage.CAS(ctx, domain, previous, raw, uuid.NewString())
+	matched, err := n.publish(ctx, term, domain, previous, raw)
 	if err != nil {
 		return err
 	}
@@ -218,11 +231,11 @@ func (n *Node) acquire(ctx context.Context, domain string, s *slot, previous []b
 		return errStale
 	}
 	w.finish(false)
-	e := &engine{domain: domain, root: r, live: map[uint64]bool{w.ID(): true}, retired: make(map[uint64]bool), raw: raw, writer: w, bytes: uint64(len(header)), state: newTree(), receipts: newReceipts()}
+	e := &engine{domain: domain, term: term, root: r, live: map[uint64]bool{w.ID(): true}, retired: make(map[uint64]bool), raw: raw, writer: w, bytes: uint64(len(header)), state: newTree(), receipts: newReceipts()}
 	if err = n.recover(ctx, e, old.Blob); err != nil {
 		return err
 	}
-	current, err := n.storage.Root(ctx, domain)
+	current, err := n.root(ctx, term, domain)
 	if err != nil {
 		return err
 	}
@@ -253,6 +266,10 @@ func (n *Node) Close() error {
 	n.mu.Unlock()
 	n.server.Stop()
 	n.wg.Wait()
+	var closeErr error
+	if n.authority != nil {
+		closeErr = n.authority.Close()
+	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	for _, s := range n.slots {
@@ -269,7 +286,7 @@ func (n *Node) Close() error {
 		_ = p.Close()
 	}
 	_ = n.listener.Close()
-	return nil
+	return closeErr
 }
 
 type peerService interface {
@@ -313,6 +330,13 @@ func (n *Node) peer(ctx context.Context, in *wrapperspb.BytesValue) (*wrapperspb
 	if q.Op == "probe" {
 		return wireEncode(wireResponse{Response: Response{Matched: q.ID == n.id}})
 	}
+	if n.authority != nil {
+		out, err := n.managed(ctx, q, true)
+		return encodeReply(out, err)
+	}
+	if q.ForwardTo.Owner != "" {
+		return encodeReply(Response{}, errStale)
+	}
 	var out Response
 	raw, err := n.storage.Root(ctx, q.Domain)
 	if err == nil {
@@ -346,10 +370,16 @@ func (n *Node) peer(ctx context.Context, in *wrapperspb.BytesValue) (*wrapperspb
 			}
 		}
 	}
+	return encodeReply(out, err)
+}
+
+func encodeReply(out Response, err error) (*wrapperspb.BytesValue, error) {
 	v := wireResponse{Response: out}
 	if err != nil {
 		v.Error = err.Error()
 		switch {
+		case errors.Is(err, errRecovering):
+			v.Code = 5
 		case errors.Is(err, ErrConflict):
 			v.Code = 1
 		case errors.Is(err, errStale):

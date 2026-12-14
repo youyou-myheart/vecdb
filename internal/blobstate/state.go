@@ -37,6 +37,7 @@ type Storage interface {
 }
 
 type Request struct {
+	ForwardTo         Term // routing only, never part of the persisted mutation or dedup key
 	Domain            string
 	Op                string // read, get, window, commit
 	Expected          bool
@@ -83,6 +84,7 @@ func newTree() *btree.BTreeG[item] {
 }
 
 type engine struct {
+	term      Term
 	mu        sync.Mutex
 	domain    string
 	root      Root
@@ -280,11 +282,24 @@ func (n *Node) rotate(ctx context.Context, e *engine) error {
 	return nil
 }
 
-func (n *Node) perform(ctx context.Context, e *engine, q Request) (Response, error) {
+func (n *Node) perform(ctx context.Context, e *engine, q Request) (result Response, resultErr error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.poisoned {
 		return Response{}, errStale
+	}
+	if n.authority != nil {
+		// The lease can expire while queued, during Blob IO, or during a scan.
+		// Never return an old result. A complete unacknowledged append may be
+		// replayed by the new leader, using its original request ID.
+		if err := n.checkTerm(ctx, e.term); err != nil {
+			return Response{}, err
+		}
+		defer func() {
+			if err := n.checkTerm(ctx, e.term); err != nil {
+				result, resultErr = Response{}, err
+			}
+		}()
 	}
 	out := Response{Revision: e.version}
 	if q.Op == "read" || q.Op == "get" || q.Op == "window" {

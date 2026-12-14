@@ -2,7 +2,9 @@
 
 Go 服务提供向量读写、HNSW 和精确检索、属性过滤。TiKV 持久化分片日志与幂等凭证，SeaweedFS 保存图检查点。
 
-可选的 [FStore 后端](docs/fstore.md) 使用 `-tags=fstore` 构建。业务日志、状态快照和不可变对象写入 Blob，内存状态机提供读取，FMeta KV 保存写入者、根索引和临时分配名称。各 namespace、Collection 和 Bucket 独立恢复，提交不依赖跨 Shard 事务。旧 FStore KV 格式须停写后用 [fstore-migrate](docs/fstore.md#旧版-fstore-kv-离线导入) 导入。
+可通过 [FHA 选主模式](docs/fstore-fha.md) 把日志写入者选举和根 Blob 目录交给 FHA。业务 WAL 始终写入普通 Pool 的 Blob。
+
+可选的 [FStore 后端](docs/fstore.md) 使用 `-tags=fstore` 构建。业务日志、状态快照和不可变对象写入 Blob，内存状态机提供读取，默认模式下 FMeta KV 保存写入者、根索引和临时分配名称。各 namespace、Collection 和 Bucket 独立恢复，提交不依赖跨 Shard 事务。旧 FStore KV 格式须停写后用 [fstore-migrate](docs/fstore.md#旧版-fstore-kv-离线导入) 导入。
 
 先阅读 [当前架构与分区设计](ARCHITECTURE.md)：其中说明了两层分区、Worker 部署与图副本复制。DataPartition 和 IndexPartition 共用选主与日志接口，Dispatcher 按来源 LSN 续读并投递给目标索引。详见 [分片日志协议与数据流](CLUSTER_ROUTING.md#分片日志接口)。
 

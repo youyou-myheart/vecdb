@@ -5,6 +5,7 @@ Build TEST_BINARY with: go test -tags=fstore -c ./internal/vector
 """
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -64,6 +65,12 @@ def verify(root):
                 result=subprocess.run([TEST_BINARY,'-test.run='+pattern,'-test.v','-test.timeout=240s'],env=dict(env,VECDB_FSTORE_STAGE=stage),stdout=log,stderr=subprocess.STDOUT,timeout=250)
             if result.returncode:raise AssertionError((label,(root/(label+'.log')).read_text()))
             print('PASS',label,flush=True)
+        fha_enabled = os.environ.get('VECDB_TEST_FHA') == '1'
+        if fha_enabled:
+            env['FSTORE_TEST_FHA_VOTERS'] = ','.join(addresses[:5])
+            run('fha-journal', '^TestFStoreFHAJournal$')
+            if 'PASS: TestFStoreFHAJournal' not in (root/'fha-journal.log').read_text():
+                raise AssertionError('FHA test missing, build with -tags="fstore fha"')
         run('adapter', '^TestFStore(Transactions|Objects|MultiTenantRecovery|Fencing|ClusterCapabilities|OrdinaryMutationsConcurrentWAL|OrdinaryGroupCapacity|BlobJournal|JournalRecoveryEdges|LegacyJournalRejected|LegacyMigration)$')
         run('write-before-crash','^TestFStoreProcessRestart$','write')
         info=json.loads((root/'scenario.json').read_text())
@@ -85,23 +92,61 @@ def verify(root):
         if server_binary:=os.environ.get('VECDB_FSTORE_SERVER_BINARY'):
             address=endpoint()
             app_env=dict(env,STORAGE_BACKEND='fstore',FSTORE_MASTER=addresses[5],FSTORE_POOL='vecdb',FSTORE_BUCKET='vecdb-api-tests',NAMESPACE='api-test',DIMENSION='2',PARTITIONS='1',LISTEN_ADDR=address,API_TOKEN='vecdb-fstore-test-secret',DATA_BACKEND='txn')
-            def request(path,data=None,method=None):
+            if fha_enabled:
+                # The journal test already provisioned this Pool.
+                app_env['FSTORE_FHA_VOTERS'] = env['FSTORE_TEST_FHA_VOTERS']
+            def request(path,data=None,method=None,target=address):
                 body=None if data is None else json.dumps(data).encode()
-                req=urllib.request.Request('http://'+address+path,data=body,method=method,headers={'Authorization':'Bearer vecdb-fstore-test-secret','Content-Type':'application/json'})
+                req=urllib.request.Request('http://'+target+path,data=body,method=method,headers={'Authorization':'Bearer vecdb-fstore-test-secret','Content-Type':'application/json'})
                 with urllib.request.urlopen(req,timeout=15) as response:return json.load(response)
+            def wait_server(process, target):
+                deadline = time.monotonic() + 30
+                while True:
+                    try:
+                        request('/healthz', target=target)
+                        return
+                    except Exception:
+                        if process.poll() is not None or time.monotonic() > deadline:
+                            raise
+                        time.sleep(.1)
+
+            def fha_failover(primary):
+                standby = endpoint()
+                with (root/'vecdb-fha-standby.log').open('w') as log:
+                    peer = subprocess.Popen([server_binary], env=dict(app_env, LISTEN_ADDR=standby),
+                                            stdout=log, stderr=subprocess.STDOUT)
+                    try:
+                        wait_server(peer, standby)
+                        assert request('/v1/records/a', target=standby)['vector'] == [1, 2]
+                        primary.send_signal(signal.SIGSTOP)
+                        try:
+                            # No step-down. The standby must win a new term,
+                            # close the old chain and recover it before ACK.
+                            result = request('/v1/records/b', {'request_id':'during-stop', 'vector':[3,4]}, 'PUT', standby)
+                            assert result['durable'], result
+                        finally:
+                            primary.send_signal(signal.SIGCONT)
+                        assert request('/v1/records/b')['vector'] == [3, 4]
+                        assert request('/v1/records/c', {'request_id':'after-resume', 'vector':[5,6]}, 'PUT')['durable']
+                        assert request('/v1/records/c', target=standby)['vector'] == [5, 6]
+                        print('PASS FHA two-process SIGSTOP, failover, SIGCONT and forwarded writes', flush=True)
+                    finally:
+                        peer.kill()
+                        peer.wait(timeout=10)
+
             for iteration in range(2):
                 with (root/f'vecdb-server-{iteration}.log').open('w') as log:
                     process=subprocess.Popen([server_binary],env=app_env,stdout=log,stderr=subprocess.STDOUT)
                     try:
-                        deadline=time.monotonic()+30
-                        while True:
-                            try:request('/healthz');break
-                            except Exception:
-                                if process.poll() is not None or time.monotonic()>deadline:raise
-                                time.sleep(.1)
+                        wait_server(process, address)
                         if iteration==0:
                             assert request('/v1/records/a',{'request_id':'api-write','vector':[1,2]},'PUT')['durable']
                             request('/v1/checkpoint',{},'POST')
+                            if fha_enabled:
+                                fha_failover(process)
+                        elif fha_enabled:
+                            assert request('/v1/records/b')['vector'] == [3, 4]
+                            assert request('/v1/records/c')['vector'] == [5, 6]
                         rec=request('/v1/records/a');assert rec['vector']==[1,2],rec
                         result=request('/v1/search',{'vector':[1,2],'k':1,'exact':True},'POST')
                         assert result['hits'] and result['hits'][0]['id']=='a',result

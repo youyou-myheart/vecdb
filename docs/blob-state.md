@@ -4,6 +4,8 @@
 不再以一次 FMeta KV 事务作为业务写确认点。`internal/blobstate` 是不依赖 CGO 的
 日志/FSM/接管实现，`internal/vector/fstore_journal.go` 提供 FStore 存储适配。
 
+FHA 模式的选主、租约、目录和升级流程见 [FHA 选主模式](fstore-fha.md)。下文的 KV 根查询与选主只适用于默认模式，两种模式共享相同的业务 Blob 帧格式和恢复逻辑。
+
 ## 地址、格式与路由
 
 每个新建逻辑域的 FMeta route group 只保存 `\0vecdb/blob-state-v1`，包含 format、epoch、

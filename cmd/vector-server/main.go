@@ -74,7 +74,16 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		bootstrap, err := strconv.ParseBool(env("FSTORE_FHA_BOOTSTRAP", "false"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		adopt, err := strconv.ParseBool(env("FSTORE_FHA_ADOPT", "false"))
+		if err != nil {
+			log.Fatal(err)
+		}
 		repo, objects, e = vector.OpenFStore(vector.FStoreOptions{
+			FHAVoters: os.Getenv("FSTORE_FHA_VOTERS"), FHABootstrap: bootstrap, FHAAdopt: adopt,
 			Master: os.Getenv("FSTORE_MASTER"), Pool: os.Getenv("FSTORE_POOL"),
 			Bucket: env("FSTORE_BUCKET", "vector-index-poc"), WriteBlockBytes: block,
 			JournalListen: os.Getenv("FSTORE_JOURNAL_LISTEN"), JournalAdvertise: os.Getenv("FSTORE_JOURNAL_ADVERTISE"),
