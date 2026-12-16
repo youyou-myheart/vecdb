@@ -33,17 +33,21 @@ import (
 )
 
 type benchConfig struct {
-	mode     string
-	qps      int
-	duration time.Duration
-	records  int
-	dim      int
-	ef       int
-	workers  int
-	clients  int
-	tenants  int
-	quant    string
-	asJSON   bool
+	mode       string
+	qps        int
+	duration   time.Duration
+	records    int
+	dim        int
+	ef         int
+	workers    int
+	clients    int
+	tenants    int
+	quant      string
+	asJSON     bool
+	grpcAddr   string
+	httpAddr   string
+	token      string
+	verifyOnly bool
 }
 
 type scenarioResult struct {
@@ -594,6 +598,8 @@ func runAll(ctx context.Context, cfg benchConfig) ([]scenarioResult, error) {
 		return runGRPCSuite(ctx, cfg, recs, queries)
 	case "http":
 		return runHTTPSuite(ctx, cfg, recs, queries)
+	case "remote":
+		return runRemoteSuite(ctx, cfg, recs, queries)
 	case "all":
 		r1, err := runEngineSuite(ctx, cfg, recs, queries)
 		if err != nil {
@@ -618,7 +624,7 @@ func runAll(ctx context.Context, cfg benchConfig) ([]scenarioResult, error) {
 
 func main() {
 	var cfg benchConfig
-	flag.StringVar(&cfg.mode, "mode", "all", "benchmark suite: all, engine, grpc, http")
+	flag.StringVar(&cfg.mode, "mode", "all", "benchmark suite: all, engine, grpc, http, remote")
 	flag.IntVar(&cfg.qps, "qps", 40000, "target QPS (0 = max burst)")
 	flag.DurationVar(&cfg.duration, "duration", 5*time.Second, "duration per scenario")
 	flag.IntVar(&cfg.records, "records", 10000, "number of vectors")
@@ -629,6 +635,10 @@ func main() {
 	flag.IntVar(&cfg.tenants, "tenants", 4, "multi-tenant HTTP tenant count")
 	flag.StringVar(&cfg.quant, "quant", vector.QuantF32, "quantization: f32, sq8, f64")
 	flag.BoolVar(&cfg.asJSON, "json", false, "output JSON report")
+	flag.StringVar(&cfg.grpcAddr, "grpc-addr", "", "remote mode: vector-server gRPC address")
+	flag.StringVar(&cfg.httpAddr, "http-addr", "", "remote mode: vector-server HTTP address")
+	flag.StringVar(&cfg.token, "token", "", "remote mode: API_TOKEN")
+	flag.BoolVar(&cfg.verifyOnly, "verify-only", false, "remote mode: verify post-restart persisted marker")
 	flag.Parse()
 
 	ctx := context.Background()
@@ -641,6 +651,9 @@ func main() {
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(results)
+		return
+	}
+	if len(results) == 0 {
 		return
 	}
 	fmt.Printf("=== vecdb e2ebench (CPU=%d, records=%d, dim=%d, quant=%s, target=%d QPS, dur=%v) ===\n",
