@@ -206,6 +206,52 @@ func (p *PartitionedService) Get(ctx context.Context, id string) (Record, error)
 func (p *PartitionedService) Mutate(ctx context.Context, id string, m Mutation, deleted bool) (Record, error) {
 	return p.data[p.router.DataForID(id)].Mutate(ctx, id, m, deleted)
 }
+func (p *PartitionedService) MutateBatch(ctx context.Context, items []BatchMutationItem) []BatchMutationResult {
+	if len(items) == 0 {
+		return nil
+	}
+	if p.layout.DataPartitions <= 1 {
+		return p.data[DataPartitionID(0)].MutateBatch(ctx, items)
+	}
+	type partSlice struct {
+		indices []int
+		items   []BatchMutationItem
+	}
+	byPart := make(map[DataPartitionID]*partSlice, min(len(items), p.layout.DataPartitions))
+	for i, item := range items {
+		pid := p.router.DataForID(item.ID)
+		ps := byPart[pid]
+		if ps == nil {
+			ps = &partSlice{}
+			byPart[pid] = ps
+		}
+		ps.indices = append(ps.indices, i)
+		ps.items = append(ps.items, item)
+	}
+	out := make([]BatchMutationResult, len(items))
+	if len(byPart) == 1 {
+		for pid, ps := range byPart {
+			res := p.data[pid].MutateBatch(ctx, ps.items)
+			for j, idx := range ps.indices {
+				out[idx] = res[j]
+			}
+		}
+		return out
+	}
+	var wg sync.WaitGroup
+	for pid, ps := range byPart {
+		wg.Add(1)
+		go func(pid DataPartitionID, ps *partSlice) {
+			defer wg.Done()
+			res := p.data[pid].MutateBatch(ctx, ps.items)
+			for j, idx := range ps.indices {
+				out[idx] = res[j]
+			}
+		}(pid, ps)
+	}
+	wg.Wait()
+	return out
+}
 func (p *PartitionedService) each(ctx context.Context, fn func(PartitionIndex) error) error {
 	ids := p.router.QueryIndexes(Search{})
 	errs := make([]error, len(ids))

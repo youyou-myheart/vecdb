@@ -151,67 +151,119 @@ func runRemoteSuite(ctx context.Context, cfg benchConfig, recs []vector.Record, 
 		return nil
 	}
 
-	var wSeq, mSeq atomic.Int64
-	results := []scenarioResult{
-		runPaced(fmt.Sprintf("fstore+grpc: Primary ANN Search (ef=%d)", cfg.ef), cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
-			idx := (w*17 + s) % qLen
-			_, err := clients[w%numClients].Search(ctx, &pb.SearchRequest{
-				Vector:   queries[idx],
-				K:        10,
-				EfSearch: uint32(cfg.ef),
-			})
-			return err
-		}),
-		runPaced("fstore+grpc: Primary Filtered-Exact (rare=0)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
-			idx := (w*17 + s) % qLen
-			_, err := clients[w%numClients].Search(ctx, &pb.SearchRequest{
-				Vector: queries[idx],
-				K:      10,
-				Filter: rare,
-			})
-			return err
-		}),
-		runPaced("fstore+grpc: Primary Point Get (FStore state)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
-			id := recs[(w*17+s)%len(recs)].ID
-			_, err := clients[w%numClients].Get(ctx, &pb.GetRequest{Id: id})
-			return err
-		}),
-		runPaced(fmt.Sprintf("fstore+http: Primary ANN Search (ef=%d)", cfg.ef), cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
-			return postSearch(annBodies[(w*17+s)%qLen])
-		}),
-		runPaced("fstore+http: Primary Filtered-Exact (rare=0)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
-			return postSearch(filtBodies[(w*17+s)%qLen])
-		}),
-		runPaced("fstore+grpc: Durable Write-Only (FStore GroupCommit)", 0, 64, cfg.duration, func(w, s int) error {
+	var wSeq, bSeq, mSeq atomic.Int64
+	writeWorkers := max(1, cfg.writeWorkers)
+	batchSize := max(1, cfg.writeBatchSize)
+	batchWorkers := max(1, cfg.writeBatchWorkers)
+
+	runBatchWrite := func() scenarioResult {
+		r := runPaced(fmt.Sprintf("fstore+grpc: Durable PutBatch (x%d, vecs/s)", batchSize), 0, batchWorkers, cfg.duration, func(w, s int) error {
+			base := bSeq.Add(int64(batchSize)) - int64(batchSize)
+			items := make([]*pb.PutRequest, batchSize)
+			for i := 0; i < batchSize; i++ {
+				n := base + int64(i) + 1
+				idx := int(n) % qLen
+				items[i] = &pb.PutRequest{
+					Id:        fmt.Sprintf("bw-%05d", n%4096),
+					RequestId: fmt.Sprintf("fstore-bw-%d", n),
+					Vector:    queries[idx],
+					Payload:   map[string]string{"cluster": fmt.Sprintf("c%d", idx%2), "rare": "1"},
+				}
+			}
+			resp, err := clients[w%numClients].PutBatch(ctx, &pb.PutBatchRequest{Items: items})
+			if err != nil {
+				return err
+			}
+			if len(resp.Results) != batchSize {
+				return fmt.Errorf("short PutBatch response: %d != %d", len(resp.Results), batchSize)
+			}
+			for _, ir := range resp.Results {
+				if !ir.Durable || ir.Error != "" {
+					return fmt.Errorf("batch item failed: %s", ir.Error)
+				}
+			}
+			return nil
+		})
+		// Report effective durable vector write throughput (vectors/s), while
+		// latencies reflect per-PutBatch RPC latency.
+		r.ActualQPS *= float64(batchSize)
+		r.Total *= int64(batchSize)
+		return r
+	}
+
+	runSingleWrite := func() scenarioResult {
+		return runPaced(fmt.Sprintf("fstore+grpc: Durable Single Put (%dw)", writeWorkers), 0, writeWorkers, cfg.duration, func(w, s int) error {
 			n := wSeq.Add(1)
 			idx := int(n) % qLen
 			_, err := clients[w%numClients].Put(ctx, &pb.PutRequest{
-				Id:        fmt.Sprintf("hot-%04d", n%200),
+				Id:        fmt.Sprintf("hot-%05d", n%4096),
 				RequestId: fmt.Sprintf("fstore-w-%d", n),
 				Vector:    queries[idx],
 				Payload:   map[string]string{"cluster": fmt.Sprintf("c%d", idx%2), "rare": "1"},
 			})
 			return err
-		}),
-		runPaced("fstore+grpc: Mixed 99%R/1%W (real FStore Journal)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
-			idx := (w*17 + s) % qLen
-			if s%100 == 0 {
-				n := mSeq.Add(1)
-				_, err := clients[w%numClients].Put(ctx, &pb.PutRequest{
-					Id:        fmt.Sprintf("mix-%04d", n%200),
-					RequestId: fmt.Sprintf("fstore-mix-%d", n),
-					Vector:    queries[idx],
-					Payload:   map[string]string{"cluster": fmt.Sprintf("c%d", idx%2), "rare": "1"},
+		})
+	}
+
+	var results []scenarioResult
+	if cfg.writeOnly {
+		results = []scenarioResult{
+			runSingleWrite(),
+			runBatchWrite(),
+		}
+	} else {
+		results = []scenarioResult{
+			runPaced(fmt.Sprintf("fstore+grpc: Primary ANN Search (ef=%d)", cfg.ef), cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
+				idx := (w*17 + s) % qLen
+				_, err := clients[w%numClients].Search(ctx, &pb.SearchRequest{
+					Vector:   queries[idx],
+					K:        10,
+					EfSearch: uint32(cfg.ef),
 				})
 				return err
-			}
-			_, err := clients[w%numClients].Search(ctx, &pb.SearchRequest{
-				Vector:   queries[idx],
-				K:        10,
-				EfSearch: uint32(cfg.ef),
-			})
-			return err
-		}),
+			}),
+			runPaced("fstore+grpc: Primary Filtered-Exact (rare=0)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
+				idx := (w*17 + s) % qLen
+				_, err := clients[w%numClients].Search(ctx, &pb.SearchRequest{
+					Vector: queries[idx],
+					K:      10,
+					Filter: rare,
+				})
+				return err
+			}),
+			runPaced("fstore+grpc: Primary Point Get (FStore state)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
+				id := recs[(w*17+s)%len(recs)].ID
+				_, err := clients[w%numClients].Get(ctx, &pb.GetRequest{Id: id})
+				return err
+			}),
+			runPaced(fmt.Sprintf("fstore+http: Primary ANN Search (ef=%d)", cfg.ef), cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
+				return postSearch(annBodies[(w*17+s)%qLen])
+			}),
+			runPaced("fstore+http: Primary Filtered-Exact (rare=0)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
+				return postSearch(filtBodies[(w*17+s)%qLen])
+			}),
+			runSingleWrite(),
+			runBatchWrite(),
+			runPaced("fstore+grpc: Mixed 99%R/1%W (real FStore Journal)", cfg.qps, cfg.workers, cfg.duration, func(w, s int) error {
+				idx := (w*17 + s) % qLen
+				if s%100 == 0 {
+					n := mSeq.Add(1)
+					_, err := clients[w%numClients].Put(ctx, &pb.PutRequest{
+						Id:        fmt.Sprintf("mix-%05d", n%4096),
+						RequestId: fmt.Sprintf("fstore-mix-%d", n),
+						Vector:    queries[idx],
+						Payload:   map[string]string{"cluster": fmt.Sprintf("c%d", idx%2), "rare": "1"},
+					})
+					return err
+				}
+				_, err := clients[w%numClients].Search(ctx, &pb.SearchRequest{
+					Vector:   queries[idx],
+					K:        10,
+					EfSearch: uint32(cfg.ef),
+				})
+				return err
+			}),
+		}
 	}
 
 	// Write final durable marker into FStore before SIGKILL recovery verification.

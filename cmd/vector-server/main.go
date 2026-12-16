@@ -82,11 +82,24 @@ func main() {
 		if err != nil {
 			log.Fatal(err)
 		}
+		partDomains, err := strconv.ParseBool(env("FSTORE_PARTITION_DOMAINS", "false"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		groupRecords, err := strconv.Atoi(env("VECDB_MUTATION_GROUP_RECORDS", "0"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		groupBytes, err := strconv.Atoi(env("VECDB_MUTATION_GROUP_BYTES", "0"))
+		if err != nil {
+			log.Fatal(err)
+		}
 		repo, objects, e = vector.OpenFStore(vector.FStoreOptions{
 			FHAVoters: os.Getenv("FSTORE_FHA_VOTERS"), FHABootstrap: bootstrap, FHAAdopt: adopt,
 			Master: os.Getenv("FSTORE_MASTER"), Pool: os.Getenv("FSTORE_POOL"),
 			Bucket: env("FSTORE_BUCKET", "vector-index-poc"), WriteBlockBytes: block,
 			JournalListen: os.Getenv("FSTORE_JOURNAL_LISTEN"), JournalAdvertise: os.Getenv("FSTORE_JOURNAL_ADVERTISE"),
+			PartitionDomains: partDomains, MutationGroupRecords: groupRecords, MutationGroupBytes: groupBytes,
 		}, env("NAMESPACE", "demo/default"), dim)
 	default:
 		log.Fatal("STORAGE_BACKEND must be tikv or fstore")

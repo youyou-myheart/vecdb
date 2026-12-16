@@ -70,33 +70,54 @@ func listRecords(ctx context.Context, repos []*Repository, opts ListOptions) (Re
 			return page, ErrInvalidList
 		}
 	}
-	tx, e := repos[0].beginDataRead(ctx)
-	if e != nil {
-		return page, e
+	partitionScoped := repos[0].partitionDomains
+	var tx dataReader
+	var e error
+	if !partitionScoped {
+		tx, e = repos[0].beginDataRead(ctx)
+		if e != nil {
+			return page, e
+		}
+		defer tx.Rollback()
 	}
-	defer tx.Rollback()
 	scanned := 0
 	for ; cur.Partition < len(repos); cur.Partition++ {
 		if e = ctx.Err(); e != nil {
 			return RecordPage{}, e
+		}
+		partTx := tx
+		if partitionScoped {
+			partTx, e = repos[cur.Partition].beginDataRead(ctx)
+			if e != nil {
+				return RecordPage{}, e
+			}
 		}
 		prefix := repos[cur.Partition].Prefix + "record/"
 		start := []byte(prefix)
 		if cur.After != "" {
 			start = []byte(prefix + cur.After + "\x00")
 		}
-		it, err := tx.Iter(start, []byte(repos[cur.Partition].Prefix+"record0"))
+		it, err := partTx.Iter(start, []byte(repos[cur.Partition].Prefix+"record0"))
 		if err != nil {
+			if partitionScoped {
+				partTx.Rollback()
+			}
 			return RecordPage{}, err
 		}
 		for it.Valid() {
 			if e = ctx.Err(); e != nil {
 				it.Close()
+				if partitionScoped {
+					partTx.Rollback()
+				}
 				return RecordPage{}, e
 			}
 			var record Record
-			if e = json.Unmarshal(it.Value(), &record); e != nil {
+			if e = decodeRecord(it.Value(), &record); e != nil {
 				it.Close()
+				if partitionScoped {
+					partTx.Rollback()
+				}
 				return RecordPage{}, e
 			}
 			cur.After = hex.EncodeToString([]byte(record.ID))
@@ -107,16 +128,25 @@ func listRecords(ctx context.Context, repos []*Repository, opts ListOptions) (Re
 			// Bound work even if the entire range consists of tombstones.
 			if len(page.Records) == opts.Limit || scanned == 1000 {
 				it.Close()
+				if partitionScoped {
+					partTx.Rollback()
+				}
 				raw, _ := json.Marshal(cur)
 				page.NextCursor = base64.RawURLEncoding.EncodeToString(raw)
 				return page, nil
 			}
 			if e = it.Next(); e != nil {
 				it.Close()
+				if partitionScoped {
+					partTx.Rollback()
+				}
 				return RecordPage{}, e
 			}
 		}
 		it.Close()
+		if partitionScoped {
+			partTx.Rollback()
+		}
 		cur.After = ""
 	}
 	return page, nil

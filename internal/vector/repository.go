@@ -2,7 +2,6 @@ package vector
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -57,6 +56,9 @@ type Repository struct {
 	localMutations   *localMutationGroups
 	// FStore uses epoch/CAS fencing on every operation, not PD timestamp leases.
 	transactionalFencing bool
+	// partitionDomains isolates each data/index partition into its own blobstate
+	// domain and stores partition request receipts under the partition prefix.
+	partitionDomains bool
 }
 
 // Close closes the storage client owned by this root repository.
@@ -183,7 +185,7 @@ func (r *Repository) ensureSchema(ctx context.Context) error {
 
 func (r *Repository) key(kind, id string) []byte {
 	prefix := r.Prefix
-	if kind == "request" && r.packed == nil && r.collectionPrefix != "" {
+	if kind == "request" && r.packed == nil && r.collectionPrefix != "" && !r.partitionDomains {
 		prefix = r.collectionPrefix
 	}
 	return []byte(prefix + kind + "/" + hex.EncodeToString([]byte(id)))
@@ -197,7 +199,7 @@ func readRecord(ctx context.Context, tx transactionAPI, key []byte) (Record, err
 		return Record{}, err
 	}
 	var rec Record
-	err = json.Unmarshal(b, &rec)
+	err = decodeRecord(b, &rec)
 	return rec, err
 }
 func (r *Repository) Get(ctx context.Context, id string) (Record, error) {
@@ -246,6 +248,28 @@ func (r *Repository) Mutate(ctx context.Context, id string, m Mutation, deleted 
 	}
 }
 
+func (r *Repository) MutateBatch(ctx context.Context, items []BatchMutationItem) []BatchMutationResult {
+	if len(items) == 0 {
+		return nil
+	}
+	if r.localMutations != nil {
+		group, err := r.localMutations.group(r)
+		if err != nil {
+			out := make([]BatchMutationResult, len(items))
+			for i := range out {
+				out[i].Err = err
+			}
+			return out
+		}
+		return group.mutateBatch(ctx, items)
+	}
+	out := make([]BatchMutationResult, len(items))
+	for i, item := range items {
+		out[i].Record, out[i].Err = r.Mutate(ctx, item.ID, item.Mutation, item.Deleted)
+	}
+	return out
+}
+
 type preparedMutation struct {
 	id       string
 	mutation Mutation
@@ -263,18 +287,14 @@ func (r *Repository) prepareMutation(id string, m Mutation, deleted bool) (prepa
 			return preparedMutation{}, err
 		}
 	}
-	body, marshalErr := json.Marshal(struct {
-		ID      string
-		M       Mutation
-		Deleted bool
-	}{id, m, deleted})
-	if marshalErr != nil {
-		return preparedMutation{}, marshalErr
+	digest, size, err := fastMutationDigest(id, m, deleted)
+	if err != nil {
+		return preparedMutation{}, err
 	}
-	if len(body) > dispatchBytes-1024 {
+	if size > dispatchBytes-1024 {
 		return preparedMutation{}, errors.New("mutation exceeds dispatch byte budget")
 	}
-	return preparedMutation{id: id, mutation: m, deleted: deleted, digest: fmt.Sprintf("%x", sha256.Sum256(body)), size: len(body)}, nil
+	return preparedMutation{id: id, mutation: m, deleted: deleted, digest: digest, size: size}, nil
 }
 
 func (r *Repository) mutateOnce(ctx context.Context, id string, m Mutation, deleted bool) (Record, error) {
@@ -338,7 +358,7 @@ func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q prepared
 	b, e := tx.Get(ctx, reqKey)
 	if e == nil {
 		var old receipt
-		if e = json.Unmarshal(b, &old); e != nil {
+		if e = decodeReceipt(b, &old); e != nil {
 			return Record{}, false, e
 		}
 		if old.Digest != digest {
@@ -357,10 +377,7 @@ func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q prepared
 	if e != nil {
 		return Record{}, false, e
 	}
-	encoded, e := json.Marshal(rec)
-	if e != nil {
-		return Record{}, false, e
-	}
+	encoded := encodeRecordBinary(rec)
 	if !tail.known {
 		tail.lsn, e = r.logHead(ctx, tx)
 		if e != nil {
@@ -378,11 +395,15 @@ func (r *Repository) mutateIn(ctx context.Context, tx transactionAPI, q prepared
 			prevIndex = oldIdx
 		}
 	}
-	ack, event := mutationEnvelopes(encoded, digest, sequence, prevIndex)
-	for k, v := range map[string][]byte{string(r.key("record", id)): encoded, string(r.logKey(sequence)): event, string(reqKey): ack} {
-		if e = tx.Set([]byte(k), v); e != nil {
-			return Record{}, false, e
-		}
+	ack, event := encodeMutationEnvelopesBinary(encoded, digest, sequence, prevIndex)
+	if e = tx.Set(r.key("record", id), encoded); e != nil {
+		return Record{}, false, e
+	}
+	if e = tx.Set(r.logKey(sequence), event); e != nil {
+		return Record{}, false, e
+	}
+	if e = tx.Set(reqKey, ack); e != nil {
+		return Record{}, false, e
 	}
 	tail.lsn = sequence
 	return rec, true, nil
@@ -437,7 +458,7 @@ func (r *Repository) scanTxn(ctx context.Context, tx dataReader, kind string) ([
 			return nil, errors.New("prototype scan limit reached; no partial view published")
 		}
 		var rec Record
-		if e = json.Unmarshal(it.Value(), &rec); e != nil {
+		if e = decodeRecord(it.Value(), &rec); e != nil {
 			return nil, e
 		}
 		records = append(records, rec)

@@ -17,6 +17,8 @@ type localMutationGroups struct {
 	// Only explicit pre-proposal size rejection may split internal aggregation.
 	// Transport failures and an individual user's transaction are never split.
 	splitRejected func(error) bool
+	maxRecords    int
+	maxBytes      int
 }
 
 func (g *localMutationGroups) group(r *Repository) (*mutationGroup, error) {
@@ -33,7 +35,13 @@ func (g *localMutationGroups) group(r *Repository) (*mutationGroup, error) {
 	}
 	group := newMutationGroup(context.Background(), r, &g.metrics, r.Prefix)
 	group.splitRejected = g.splitRejected
-	group.coalesce = &localCoalescer{}
+	if g.maxRecords > 0 {
+		group.maxRecords = g.maxRecords
+	}
+	if g.maxBytes > 0 {
+		group.maxBytes = g.maxBytes
+	}
+	group.coalesce = &localCoalescer{maxRecords: group.limitRecords(), maxBytes: group.limitBytes()}
 	g.groups[r.Prefix] = group
 	return group, nil
 }

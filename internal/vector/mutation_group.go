@@ -12,9 +12,22 @@ import (
 )
 
 const (
-	mutationGroupRecords = 32
-	mutationGroupBytes   = 2 << 20
+	mutationGroupRecords    = 32
+	mutationGroupBytes      = 2 << 20
+	maxMutationGroupRecords = 1024
+	maxMutationGroupBytes   = 16 << 20
 )
+
+type BatchMutationItem struct {
+	ID       string
+	Mutation Mutation
+	Deleted  bool
+}
+
+type BatchMutationResult struct {
+	Record Record
+	Err    error
+}
 
 type mutationResult struct {
 	record Record
@@ -30,8 +43,10 @@ type mutationRequest struct {
 // Only local FStore WALs use a short, demand-driven group commit window.
 // A single producer has a target of one and never starts a timer.
 type localCoalescer struct {
-	target int
-	last   time.Time
+	target     int
+	maxRecords int
+	maxBytes   int
+	last       time.Time
 }
 
 const (
@@ -40,11 +55,19 @@ const (
 )
 
 func (c *localCoalescer) shouldWait(now time.Time, previous, queued, size int) bool {
+	maxRec := c.maxRecords
+	if maxRec <= 0 {
+		maxRec = mutationGroupRecords
+	}
+	maxB := c.maxBytes
+	if maxB <= 0 {
+		maxB = mutationGroupBytes
+	}
 	if previous > 0 {
-		c.target = min(previous+queued, mutationGroupRecords)
+		c.target = min(previous+queued, maxRec)
 		c.last = now
 	}
-	return queued > 0 && queued < c.target && size < mutationGroupBytes && now.Sub(c.last) < localBatchIdle
+	return queued > 0 && queued < c.target && size < maxB && now.Sub(c.last) < localBatchIdle
 }
 
 type mutationGroup struct {
@@ -60,6 +83,8 @@ type mutationGroup struct {
 	partition     string
 	onCommit      func()
 	splitRejected func(error) bool
+	maxRecords    int
+	maxBytes      int
 	mu            sync.Mutex
 	queue         []*mutationRequest
 	bytes         int
@@ -69,6 +94,20 @@ type mutationGroup struct {
 	wg            sync.WaitGroup
 
 	dispatchWake chan<- struct{} // immutable after publishing this owner
+}
+
+func (b *mutationGroup) limitRecords() int {
+	if b.maxRecords > 0 {
+		return b.maxRecords
+	}
+	return mutationGroupRecords
+}
+
+func (b *mutationGroup) limitBytes() int {
+	if b.maxBytes > 0 {
+		return b.maxBytes
+	}
+	return mutationGroupBytes
 }
 
 func newMutationGroup(ctx context.Context, r *Repository, p *pipelineMetrics, partition string) *mutationGroup {
@@ -114,7 +153,7 @@ func (b *mutationGroup) mutate(ctx context.Context, id string, m Mutation, delet
 			b.mu.Unlock()
 			return Record{}, err
 		}
-		if len(b.queue) < mutationGroupRecords && (len(b.queue) == 0 || b.bytes+q.size <= mutationGroupBytes) {
+		if len(b.queue) < b.limitRecords() && (len(b.queue) == 0 || b.bytes+q.size <= b.limitBytes()) {
 			// A canceled caller may return while its shared commit is resolving.
 			// The drainer must own all request data, including the CAS pointer.
 			q.mutation.Vector = append([]float64(nil), m.Vector...)
@@ -127,7 +166,7 @@ func (b *mutationGroup) mutate(ctx context.Context, id string, m Mutation, delet
 			if b.running {
 				b.queue = append(b.queue, r)
 				b.bytes += q.size
-				if c := b.coalesce; c != nil && c.target > 1 && (len(b.queue) == c.target || b.bytes >= mutationGroupBytes) {
+				if c := b.coalesce; c != nil && c.target > 1 && (len(b.queue) >= c.target || b.bytes >= b.limitBytes()) {
 					b.signalLocked()
 				} else if b.rawWriter != nil && (len(b.queue) == 1 || b.rawQueueFull()) {
 					b.signalLocked()
@@ -170,6 +209,144 @@ func (b *mutationGroup) mutate(ctx context.Context, id string, m Mutation, delet
 			return Record{}, b.ctx.Err()
 		}
 	}
+}
+
+// mutateBatch enqueues a slice of items for the same partition with minimal lock
+// contention, preserving per-item durability, idempotency, and CAS semantics.
+func (b *mutationGroup) mutateBatch(ctx context.Context, items []BatchMutationItem) []BatchMutationResult {
+	out := make([]BatchMutationResult, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	type pendingItem struct {
+		idx int
+		req *mutationRequest
+	}
+	now := time.Now()
+	pending := make([]pendingItem, 0, len(items))
+	for i, item := range items {
+		q, err := b.repo.prepareMutation(item.ID, item.Mutation, item.Deleted)
+		if err != nil {
+			out[i].Err = err
+			continue
+		}
+		q.mutation.Vector = append([]float64(nil), item.Mutation.Vector...)
+		q.mutation.Payload = cloneRecord(Record{Payload: item.Mutation.Payload}).Payload
+		if item.Mutation.ExpectedRevision != nil {
+			n := *item.Mutation.ExpectedRevision
+			q.mutation.ExpectedRevision = &n
+		}
+		pending = append(pending, pendingItem{
+			idx: i,
+			req: &mutationRequest{
+				preparedMutation: q,
+				ctx:              ctx,
+				admitted:         now,
+				result:           make(chan mutationResult, 1),
+			},
+		})
+	}
+	if len(pending) == 0 {
+		return out
+	}
+
+	maxRec := b.limitRecords()
+	maxB := b.limitBytes()
+	submitted := make([]pendingItem, 0, len(pending))
+	pos := 0
+	for pos < len(pending) {
+		b.mu.Lock()
+		if b.closed || b.ctx.Err() != nil {
+			b.mu.Unlock()
+			err := context.Canceled
+			if b.lease != nil {
+				err = ErrFenced
+			}
+			for ; pos < len(pending); pos++ {
+				out[pending[pos].idx].Err = err
+			}
+			break
+		}
+		if b.lease != nil && !b.lease.InLeaderLease(nil) {
+			b.mu.Unlock()
+			for ; pos < len(pending); pos++ {
+				out[pending[pos].idx].Err = ErrFenced
+			}
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			b.mu.Unlock()
+			for ; pos < len(pending); pos++ {
+				out[pending[pos].idx].Err = err
+			}
+			break
+		}
+		added := 0
+		for pos < len(pending) {
+			r := pending[pos].req
+			if len(b.queue) >= maxRec || (len(b.queue) > 0 && b.bytes+r.size > maxB) {
+				break
+			}
+			b.queue = append(b.queue, r)
+			b.bytes += r.size
+			submitted = append(submitted, pending[pos])
+			pos++
+			added++
+		}
+		if added > 0 {
+			if b.running {
+				if c := b.coalesce; c != nil && (len(b.queue) >= max(c.target, 1) || b.bytes >= maxB) {
+					b.signalLocked()
+				} else if b.rawWriter != nil && (len(b.queue) == added || b.rawQueueFull()) {
+					b.signalLocked()
+				}
+			} else {
+				b.running = true
+				b.wg.Add(1)
+				if b.coalesce != nil {
+					go b.drain(nil)
+				} else if b.rawWriter == nil {
+					batch := b.queue
+					b.queue, b.bytes = nil, 0
+					go b.drain(batch)
+				} else {
+					if b.rawCtx == nil {
+						b.rawCtx, b.rawStop = context.WithCancel(b.ctx)
+					}
+					batch := b.queue
+					b.queue, b.bytes = nil, 0
+					go b.drainRaw(b.rawCtx, batch)
+				}
+			}
+			b.mu.Unlock()
+			continue
+		}
+		changed := b.changed
+		b.mu.Unlock()
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			for ; pos < len(pending); pos++ {
+				out[pending[pos].idx].Err = ctx.Err()
+			}
+		case <-b.ctx.Done():
+			for ; pos < len(pending); pos++ {
+				out[pending[pos].idx].Err = b.ctx.Err()
+			}
+		}
+	}
+
+	for _, p := range submitted {
+		select {
+		case res := <-p.req.result:
+			out[p.idx] = BatchMutationResult{Record: res.record, Err: res.err}
+		case <-ctx.Done():
+			out[p.idx].Err = ctx.Err()
+		case <-b.ctx.Done():
+			out[p.idx].Err = b.ctx.Err()
+		}
+	}
+	return out
 }
 
 func (b *mutationGroup) close() {

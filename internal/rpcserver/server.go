@@ -45,7 +45,7 @@ func New(b Backend, token, namespace string, gateway bool, options ...grpc.Serve
 func NewWithCollections(b Backend, mgr *vector.CollectionManager, token, namespace string, gateway bool, options ...grpc.ServerOption) *grpc.Server {
 	roles, ok := b.(interface{ HasRole(string) bool })
 	worker := ok && roles.HasRole(vector.RoleWorker)
-	options = append(options, grpc.MaxRecvMsgSize(1<<20), grpc.MaxSendMsgSize(64<<20), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	options = append(options, grpc.MaxRecvMsgSize(16<<20), grpc.MaxSendMsgSize(64<<20), grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		tenantCtx, isMultiTenant, err := authenticateTenantRPC(ctx, info.FullMethod, token, mgr)
 		if isMultiTenant {
 			if err != nil {
@@ -188,6 +188,109 @@ func (s *Server) Put(ctx context.Context, r *pb.PutRequest) (*pb.MutationRespons
 		return nil, status.Error(codes.InvalidArgument, e.Error())
 	}
 	return s.applyMutation(ctx, r.Route, r.Id, vector.Mutation{RequestID: r.RequestId, Vector: r.Vector, Payload: r.Payload, ExpectedRevision: r.ExpectedRevision}, false)
+}
+
+func (s *Server) PutBatch(ctx context.Context, r *pb.PutBatchRequest) (*pb.PutBatchResponse, error) {
+	if len(r.Items) == 0 || len(r.Items) > 2048 {
+		return nil, status.Error(codes.InvalidArgument, "batch must contain 1..2048 items")
+	}
+	resp := &pb.PutBatchResponse{Results: make([]*pb.PutBatchItemResult, len(r.Items))}
+	if tc, ok := tenantFromContext(ctx); ok {
+		dim, err := s.collections.Dimension(tc.tenantID, tc.collection)
+		if err != nil {
+			return nil, rpcError(err)
+		}
+		for i, item := range r.Items {
+			if item == nil || !validID(item.Id) || item.RequestId == "" || len(item.RequestId) > 256 {
+				resp.Results[i] = &pb.PutBatchItemResult{Error: "valid id and request_id required", Code: uint32(codes.InvalidArgument)}
+				continue
+			}
+			if e := vector.ValidateVector(item.Vector, dim); e != nil {
+				resp.Results[i] = &pb.PutBatchItemResult{Error: e.Error(), Code: uint32(codes.InvalidArgument)}
+				continue
+			}
+			rec, e := s.collections.Mutate(ctx, tc.tenantID, tc.collection, item.Id, vector.Mutation{
+				RequestID:        item.RequestId,
+				Vector:           item.Vector,
+				Payload:          item.Payload,
+				ExpectedRevision: item.ExpectedRevision,
+			}, false)
+			if e != nil {
+				st := status.Convert(rpcError(e))
+				resp.Results[i] = &pb.PutBatchItemResult{Error: st.Message(), Code: uint32(st.Code())}
+			} else {
+				resp.Results[i] = &pb.PutBatchItemResult{Durable: true, Token: &pb.Token{Id: rec.ID, Revision: rec.Revision}}
+			}
+		}
+		return resp, nil
+	}
+
+	dim := s.backend.VectorDimension()
+	validIdx := make([]int, 0, len(r.Items))
+	batch := make([]vector.BatchMutationItem, 0, len(r.Items))
+	for i, item := range r.Items {
+		if item == nil || !validID(item.Id) || item.RequestId == "" || len(item.RequestId) > 256 {
+			resp.Results[i] = &pb.PutBatchItemResult{Error: "valid id and request_id required", Code: uint32(codes.InvalidArgument)}
+			continue
+		}
+		if e := vector.ValidateVector(item.Vector, dim); e != nil {
+			resp.Results[i] = &pb.PutBatchItemResult{Error: e.Error(), Code: uint32(codes.InvalidArgument)}
+			continue
+		}
+		if item.Route != nil {
+			res, e := s.applyMutation(ctx, item.Route, item.Id, vector.Mutation{
+				RequestID:        item.RequestId,
+				Vector:           item.Vector,
+				Payload:          item.Payload,
+				ExpectedRevision: item.ExpectedRevision,
+			}, false)
+			if e != nil {
+				st := status.Convert(e)
+				resp.Results[i] = &pb.PutBatchItemResult{Error: st.Message(), Code: uint32(st.Code())}
+			} else {
+				resp.Results[i] = &pb.PutBatchItemResult{Durable: res.Durable, Token: res.Token}
+			}
+			continue
+		}
+		validIdx = append(validIdx, i)
+		batch = append(batch, vector.BatchMutationItem{
+			ID: item.Id,
+			Mutation: vector.Mutation{
+				RequestID:        item.RequestId,
+				Vector:           item.Vector,
+				Payload:          item.Payload,
+				ExpectedRevision: item.ExpectedRevision,
+			},
+		})
+	}
+	if len(batch) == 0 {
+		return resp, nil
+	}
+	if batcher, ok := s.backend.(interface {
+		MutateBatch(context.Context, []vector.BatchMutationItem) []vector.BatchMutationResult
+	}); ok {
+		results := batcher.MutateBatch(ctx, batch)
+		for j, idx := range validIdx {
+			res := results[j]
+			if res.Err != nil {
+				st := status.Convert(rpcError(res.Err))
+				resp.Results[idx] = &pb.PutBatchItemResult{Error: st.Message(), Code: uint32(st.Code())}
+			} else {
+				resp.Results[idx] = &pb.PutBatchItemResult{Durable: true, Token: &pb.Token{Id: res.Record.ID, Revision: res.Record.Revision}}
+			}
+		}
+		return resp, nil
+	}
+	for j, idx := range validIdx {
+		rec, e := s.backend.Mutate(ctx, batch[j].ID, batch[j].Mutation, false)
+		if e != nil {
+			st := status.Convert(rpcError(e))
+			resp.Results[idx] = &pb.PutBatchItemResult{Error: st.Message(), Code: uint32(st.Code())}
+		} else {
+			resp.Results[idx] = &pb.PutBatchItemResult{Durable: true, Token: &pb.Token{Id: rec.ID, Revision: rec.Revision}}
+		}
+	}
+	return resp, nil
 }
 func (s *Server) Get(ctx context.Context, r *pb.GetRequest) (*pb.Record, error) {
 	if !validID(r.Id) {

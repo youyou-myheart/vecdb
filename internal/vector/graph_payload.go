@@ -109,7 +109,7 @@ func (g *graphReplica) loadReferenceEntry(ctx context.Context, e GraphEntry) (*G
 			ref := ch.Ref
 			repo := g.journal.c.data[ref.Source]
 			var event LogEvent
-			if err = json.Unmarshal(values[string(repo.logKey(ref.LSN))], &event); err != nil {
+			if err = decodeLogEvent(values[string(repo.logKey(ref.LSN))], &event); err != nil {
 				return nil, fmt.Errorf("missing or invalid data log reference: %w", err)
 			}
 			if event.Sequence != ref.LSN || event.Record.ID != ref.ID || event.Record.Revision != ref.Revision || recordHash(event.Record) != ref.Hash {

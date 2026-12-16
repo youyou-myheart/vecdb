@@ -26,10 +26,11 @@ var ErrCrossRoute = errors.New("FStore transaction crosses route groups")
 var fstoreStamp = []byte("\x00vecdb/transaction-v1")
 
 type fstoreBackend struct {
-	client  *fstore.Client
-	prefix  string
-	objects *fstoreBlobs
-	journal *blobstate.Node
+	client           *fstore.Client
+	prefix           string
+	objects          *fstoreBlobs
+	journal          *blobstate.Node
+	partitionDomains bool
 }
 
 func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, *Objects, error) {
@@ -46,7 +47,11 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 	if err != nil {
 		return nil, nil, err
 	}
-	b := &fstoreBackend{client: c, prefix: "vector-v0/" + hex.EncodeToString([]byte(namespace)) + "/"}
+	b := &fstoreBackend{
+		client:           c,
+		prefix:           "vector-v0/" + hex.EncodeToString([]byte(namespace)) + "/",
+		partitionDomains: o.PartitionDomains,
+	}
 	storage := &fstoreJournalStorage{client: c, block: o.WriteBlockBytes}
 	authority, err := newJournalAuthority(o, storage)
 	if err != nil {
@@ -59,8 +64,30 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 		return nil, nil, err
 	}
 	b.objects = newFStoreBlobs(c, o.Bucket, o.WriteBlockBytes, b.journal)
-	writes := &localMutationGroups{splitRejected: fstoreBatchTooLarge}
-	r := &Repository{Prefix: b.prefix, Dimension: dimension, transactionalFencing: true, localMutations: writes}
+	maxRecords := o.MutationGroupRecords
+	if maxRecords < 0 || maxRecords > maxMutationGroupRecords {
+		b.journal.Close()
+		c.Close()
+		return nil, nil, fmt.Errorf("MutationGroupRecords must be 0..%d", maxMutationGroupRecords)
+	}
+	maxBytes := o.MutationGroupBytes
+	if maxBytes < 0 || maxBytes > maxMutationGroupBytes {
+		b.journal.Close()
+		c.Close()
+		return nil, nil, fmt.Errorf("MutationGroupBytes must be 0..%d", maxMutationGroupBytes)
+	}
+	writes := &localMutationGroups{
+		splitRejected: fstoreBatchTooLarge,
+		maxRecords:    maxRecords,
+		maxBytes:      maxBytes,
+	}
+	r := &Repository{
+		Prefix:               b.prefix,
+		Dimension:            dimension,
+		transactionalFencing: true,
+		partitionDomains:     o.PartitionDomains,
+		localMutations:       writes,
+	}
 	r.beginTxn = func() (transactionAPI, error) {
 		// Physical time is ONLY a takeover/GC scheduling hint on this backend.
 		// Authority is checked through the durable journal root and in-memory epochs. No PD TSO,
@@ -83,21 +110,52 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 	return r, &Objects{Client: b.objects, Bucket: o.Bucket, probeOnEnsure: true}, nil
 }
 
-// One namespace (including all cluster partitions) is one transaction domain.
-// Multi-tenant collections have independent domains; Catalog uses the root.
-func (b *fstoreBackend) domain(key []byte) (string, error) {
+func isFourDigits(s string) bool {
+	if len(s) != 4 {
+		return false
+	}
+	for i := 0; i < 4; i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// One namespace (including all cluster partitions) is one transaction domain by
+// default. Multi-tenant collections always have independent domains. When
+// partitionDomains is enabled for standalone PartitionedService, each data/XXXX
+// and its 1:1 index/index-XXXX share an independent partition domain so writes
+// scale horizontally across FStore Blob writers.
+func (b *fstoreBackend) domainScope(key []byte) (domain, scope string, err error) {
 	if !bytes.HasPrefix(key, []byte(b.prefix)) {
-		return "", ErrCrossRoute
+		return "", "", ErrCrossRoute
 	}
 	rest := strings.TrimPrefix(string(key), b.prefix)
 	if strings.HasPrefix(rest, "tenants/") {
 		parts := strings.SplitN(rest, "/", 4)
 		if len(parts) != 4 || parts[1] == "" || parts[2] == "" {
-			return "", ErrCrossRoute
+			return "", "", ErrCrossRoute
 		}
-		return b.prefix + strings.Join(parts[:3], "/") + "/", nil
+		d := b.prefix + strings.Join(parts[:3], "/") + "/"
+		return d, d, nil
 	}
-	return b.prefix, nil
+	if b.partitionDomains {
+		if strings.HasPrefix(rest, "data/") && len(rest) > 10 && rest[9] == '/' && isFourDigits(rest[5:9]) {
+			d := b.prefix + rest[:10]
+			return d, d, nil
+		}
+		if strings.HasPrefix(rest, "index/index-") && len(rest) > 17 && rest[16] == '/' && isFourDigits(rest[12:16]) {
+			part := rest[12:16]
+			return b.prefix + "data/" + part + "/", b.prefix + rest[:17], nil
+		}
+	}
+	return b.prefix, b.prefix, nil
+}
+
+func (b *fstoreBackend) domain(key []byte) (string, error) {
+	d, _, err := b.domainScope(key)
+	return d, err
 }
 
 func fstoreConflict(err error) error {
@@ -186,19 +244,29 @@ func (t *fstoreTransaction) prepareWrite(key []byte) error {
 	return nil
 }
 func (t *fstoreTransaction) scan(ctx context.Context, start, end, cursor []byte, limit uint32, reverse bool) (fstore.Result, error) {
+	domain, scope, err := t.backend.domainScope(start)
+	if err != nil {
+		t.aborted = err
+		return fstore.Result{}, err
+	}
 	if err := t.selectGroup(ctx, start); err != nil {
 		return fstore.Result{}, err
 	}
-	// End may be prefixSuccessor(domain), but must not extend outside it.
-	if len(end) == 0 || bytes.Compare(end, prefixEnd([]byte(t.domain))) > 0 {
+	// End may be prefixSuccessor(scope), but must not extend outside it.
+	if len(end) == 0 || bytes.Compare(end, prefixEnd([]byte(scope))) > 0 {
 		t.aborted = ErrCrossRoute
 		return fstore.Result{}, ErrCrossRoute
 	}
-	if t.domain == t.backend.prefix {
-		collections := []byte(t.backend.prefix + "tenants/")
-		if bytes.Compare(start, prefixEnd(collections)) < 0 && bytes.Compare(end, collections) > 0 {
-			t.aborted = ErrCrossRoute
-			return fstore.Result{}, ErrCrossRoute
+	if domain == t.backend.prefix {
+		guarded := [][]byte{[]byte(t.backend.prefix + "tenants/")}
+		if t.backend.partitionDomains {
+			guarded = append(guarded, []byte(t.backend.prefix+"data/"), []byte(t.backend.prefix+"index/index-"))
+		}
+		for _, g := range guarded {
+			if bytes.Compare(start, prefixEnd(g)) < 0 && bytes.Compare(end, g) > 0 {
+				t.aborted = ErrCrossRoute
+				return fstore.Result{}, ErrCrossRoute
+			}
 		}
 	}
 	v, err := t.group.Do(ctx, fstore.Request{Op: fstore.Scan, Start: start, End: end, Cursor: cursor, Limit: limit, Reverse: reverse, ExpectedRevision: t.pinned, Revision: t.revision})

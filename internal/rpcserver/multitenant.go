@@ -41,6 +41,7 @@ func requiredRoleForMethod(fullMethod string) (vector.Role, bool) {
 		pb.VectorStore_Health_FullMethodName:
 		return vector.RoleReader, true
 	case pb.VectorStore_Put_FullMethodName,
+		pb.VectorStore_PutBatch_FullMethodName,
 		pb.VectorStore_Delete_FullMethodName:
 		return vector.RoleWriter, true
 	case pb.VectorStore_Checkpoint_FullMethodName:

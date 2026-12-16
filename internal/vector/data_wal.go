@@ -341,7 +341,7 @@ func loadDataReceipts(ctx context.Context, tx transactionAPI, prefix string, rec
 			return err
 		}
 		var ack receipt
-		if err := json.Unmarshal(it.Value(), &ack); err != nil {
+		if err := decodeReceipt(it.Value(), &ack); err != nil {
 			return err
 		}
 		if include(ack) {

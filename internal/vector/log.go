@@ -164,7 +164,7 @@ func (r *Repository) consumeEvents(ctx context.Context, out LogBatch, after, thr
 			break
 		}
 		var event LogEvent
-		if e = json.Unmarshal(it.Value(), &event); e != nil {
+		if e = decodeLogEvent(it.Value(), &event); e != nil {
 			return LogBatch{}, e
 		}
 		if event.Sequence != next {

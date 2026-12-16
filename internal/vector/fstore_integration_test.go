@@ -584,3 +584,81 @@ func TestFStoreOrdinaryGroupCapacity(t *testing.T) {
 		}
 	}
 }
+
+func TestFStorePartitionDomains(t *testing.T) {
+	master := os.Getenv("FSTORE_TEST_MASTER")
+	if master == "" {
+		t.Skip("FSTORE_TEST_MASTER is unset; run scripts/fstore-onebox.py")
+	}
+	r, o, err := OpenFStore(FStoreOptions{
+		Master:               master,
+		Pool:                 "vecdb",
+		Bucket:               "vecdb-tests",
+		Timeout:              10 * time.Second,
+		PartitionDomains:     true,
+		MutationGroupRecords: 128,
+		MutationGroupBytes:   4 << 20,
+	}, "part-domains/"+uuid.NewString(), 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	ctx := context.Background()
+	if err := o.Ensure(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc, err := OpenPartitionedService(ctx, r, o, 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify cross-partition transaction is rejected as ErrCrossRoute.
+	tx := mustTx(t, r)
+	mustSet(t, tx, []byte(r.Prefix+"data/0000/test-k"), []byte("a"))
+	if err := tx.Set([]byte(r.Prefix+"data/0001/test-k"), []byte("b")); !errors.Is(err, ErrCrossRoute) {
+		t.Fatalf("expected ErrCrossRoute across partitions, got %v", err)
+	}
+	tx.Rollback()
+
+	// Verify MutateBatch across all 4 partition domains + idempotency + Get + List + Sync + Checkpoint.
+	const n = 40
+	items := make([]BatchMutationItem, n)
+	for i := 0; i < n; i++ {
+		items[i] = BatchMutationItem{
+			ID: fmt.Sprintf("pd-%03d", i),
+			Mutation: Mutation{
+				RequestID: fmt.Sprintf("pd-req-%03d", i),
+				Vector:    []float64{float64(i), 1, 2, 3},
+				Payload:   map[string]string{"grp": fmt.Sprintf("g%d", i%4)},
+			},
+		}
+	}
+	res := svc.MutateBatch(ctx, items)
+	for i, rr := range res {
+		if rr.Err != nil || rr.Record.Revision != 1 || rr.Record.ID != items[i].ID {
+			t.Fatalf("batch item %d failed: %+v", i, rr)
+		}
+	}
+	// Replay same batch -> idempotent revision 1.
+	res2 := svc.MutateBatch(ctx, items)
+	for i, rr := range res2 {
+		if rr.Err != nil || rr.Record.Revision != 1 {
+			t.Fatalf("idempotent replay %d failed: %+v", i, rr)
+		}
+	}
+	// Point Get + ListRecords across all 4 independent partition domains.
+	got, err := svc.Get(ctx, "pd-019")
+	if err != nil || got.Revision != 1 || got.Vector[0] != 19 {
+		t.Fatalf("Get mismatch: %+v err=%v", got, err)
+	}
+	page, err := svc.ListRecords(ctx, ListOptions{Limit: 100})
+	if err != nil || len(page.Records) != n {
+		t.Fatalf("ListRecords across partition domains: count=%d err=%v", len(page.Records), err)
+	}
+	if err := svc.Sync(ctx); err != nil {
+		t.Fatal("Sync failed:", err)
+	}
+	if _, err := svc.Checkpoint(ctx); err != nil {
+		t.Fatal("Checkpoint failed:", err)
+	}
+}

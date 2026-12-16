@@ -44,10 +44,14 @@ type benchConfig struct {
 	tenants    int
 	quant      string
 	asJSON     bool
-	grpcAddr   string
-	httpAddr   string
-	token      string
-	verifyOnly bool
+	grpcAddr       string
+	httpAddr       string
+	token          string
+	verifyOnly     bool
+	writeWorkers      int
+	writeBatchWorkers int
+	writeBatchSize    int
+	writeOnly         bool
 }
 
 type scenarioResult struct {
@@ -639,6 +643,10 @@ func main() {
 	flag.StringVar(&cfg.httpAddr, "http-addr", "", "remote mode: vector-server HTTP address")
 	flag.StringVar(&cfg.token, "token", "", "remote mode: API_TOKEN")
 	flag.BoolVar(&cfg.verifyOnly, "verify-only", false, "remote mode: verify post-restart persisted marker")
+	flag.IntVar(&cfg.writeWorkers, "write-workers", 256, "remote mode: concurrent writers for single-Put write benchmark")
+	flag.IntVar(&cfg.writeBatchWorkers, "write-batch-workers", 24, "remote mode: concurrent workers for PutBatch write benchmark")
+	flag.IntVar(&cfg.writeBatchSize, "write-batch-size", 128, "remote mode: batch size for PutBatch write benchmark")
+	flag.BoolVar(&cfg.writeOnly, "write-only", false, "remote mode: run durable write-only benchmarks only")
 	flag.Parse()
 
 	ctx := context.Background()

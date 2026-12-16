@@ -152,7 +152,7 @@ func rows(t *testing.T, n *Node) Response {
 
 func TestJournalOnlyElectionUsesKV(t *testing.T) {
 	s := newMemory()
-	n := openNode(t, s, Options{SegmentBytes: 4096})
+	n := openNode(t, s, Options{SegmentBytes: 2048})
 	for i := 0; i < 30; i++ {
 		put(t, n, fmt.Sprint(i), fmt.Sprintf("k%02d", i), "v")
 	}

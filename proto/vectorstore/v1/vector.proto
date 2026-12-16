@@ -7,6 +7,7 @@ service VectorStore {
   rpc ReadChanges(ChangeRequest) returns (ChangePage);
   rpc ResolveWriteRoute(GetRequest) returns (WriteRoute);
   rpc Put(PutRequest) returns (MutationResponse);
+  rpc PutBatch(PutBatchRequest) returns (PutBatchResponse);
   rpc Get(GetRequest) returns (Record);
   rpc Delete(DeleteRequest) returns (MutationResponse);
   rpc List(ListRequest) returns (ListResponse);
@@ -27,6 +28,9 @@ message Record { string id=1; uint64 revision=2; repeated double vector=3; map<s
 message Token { string id=1; uint64 revision=2; }
 message WriteRoute { uint32 partition=1; uint32 partitions=2; string namespace=3; string endpoint=4; uint64 epoch=5; string session=6; }
 message PutRequest { string id=1; string request_id=2; repeated double vector=3; map<string,string> payload=4; optional uint64 expected_revision=5; WriteRoute route=6; }
+message PutBatchRequest { repeated PutRequest items=1; }
+message PutBatchItemResult { bool durable=1; Token token=2; string error=3; uint32 code=4; }
+message PutBatchResponse { repeated PutBatchItemResult results=1; }
 message DeleteRequest { string id=1; string request_id=2; optional uint64 expected_revision=3; WriteRoute route=4; }
 message MutationResponse { bool durable=1; Token token=2; }
 message GetRequest { string id=1; }

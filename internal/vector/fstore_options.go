@@ -16,4 +16,12 @@ type FStoreOptions struct {
 	// reachable address; the default loopback listener is for local processes.
 	JournalListen, JournalAdvertise             string
 	JournalSegmentBytes, JournalCheckpointBytes uint64
+	// PartitionDomains gives each data/index partition in a standalone
+	// PartitionedService its own independent blobstate domain and FStore Blob
+	// writer, enabling horizontal multi-partition write scaling.
+	PartitionDomains bool
+	// MutationGroupRecords and MutationGroupBytes tune local group-commit
+	// coalescing bounds (defaults: 32 records, 2 MiB; max: 1024 records, 16 MiB).
+	MutationGroupRecords int
+	MutationGroupBytes   int
 }

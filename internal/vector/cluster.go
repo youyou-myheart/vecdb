@@ -220,6 +220,9 @@ func OpenClusterService(ctx context.Context, root *Repository, objects ObjectAPI
 	if root.transactionalFencing && rawBackend {
 		return nil, errors.New("FStore requires DATA_BACKEND=txn; TiKV RawKV is unavailable")
 	}
+	if root.partitionDomains {
+		return nil, errors.New("FSTORE_PARTITION_DOMAINS is only supported for standalone PartitionedService (CLUSTER_MODE=0)")
+	}
 	started := false
 	if !rawBackend && cfg.Routing != nil && root.Client != nil {
 		walRoot := *root

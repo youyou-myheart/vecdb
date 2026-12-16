@@ -102,6 +102,89 @@ func newHandler(repo recordAPI, service searchAPI, dim int, token, namespace str
 		}
 		reply(w, 200, map[string]string{"status": "ready", "index": "hnsw-exact", "namespace": namespace})
 	})
+	mux.HandleFunc("/v1/records:batch", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "POST" {
+			w.WriteHeader(405)
+			return
+		}
+		var req struct {
+			Items []struct {
+				ID               string            `json:"id"`
+				RequestID        string            `json:"request_id"`
+				Vector           []float64         `json:"vector"`
+				Payload          map[string]string `json:"payload,omitempty"`
+				ExpectedRevision *uint64           `json:"expected_revision,omitempty"`
+				Deleted          bool              `json:"deleted,omitempty"`
+			} `json:"items"`
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 16<<20)
+		d := json.NewDecoder(r.Body)
+		d.DisallowUnknownFields()
+		if err := d.Decode(&req); err != nil {
+			reply(w, 400, map[string]string{"error": err.Error()})
+			return
+		}
+		if len(req.Items) == 0 || len(req.Items) > 2048 {
+			reply(w, 400, map[string]string{"error": "batch must contain 1..2048 items"})
+			return
+		}
+		type itemResp struct {
+			Durable bool           `json:"durable,omitempty"`
+			Token   *vector.Record `json:"token,omitempty"`
+			Error   string         `json:"error,omitempty"`
+		}
+		out := make([]itemResp, len(req.Items))
+		validIdx := make([]int, 0, len(req.Items))
+		batch := make([]vector.BatchMutationItem, 0, len(req.Items))
+		for i, it := range req.Items {
+			if it.ID == "" || strings.Contains(it.ID, "/") || it.RequestID == "" {
+				out[i] = itemResp{Error: "valid id and request_id required"}
+				continue
+			}
+			if !it.Deleted {
+				if err := vector.ValidateVector(it.Vector, dim); err != nil {
+					out[i] = itemResp{Error: err.Error()}
+					continue
+				}
+			}
+			validIdx = append(validIdx, i)
+			batch = append(batch, vector.BatchMutationItem{
+				ID: it.ID,
+				Mutation: vector.Mutation{
+					RequestID:        it.RequestID,
+					Vector:           it.Vector,
+					Payload:          it.Payload,
+					ExpectedRevision: it.ExpectedRevision,
+				},
+				Deleted: it.Deleted,
+			})
+		}
+		if len(batch) > 0 {
+			if batcher, ok := repo.(interface {
+				MutateBatch(context.Context, []vector.BatchMutationItem) []vector.BatchMutationResult
+			}); ok {
+				results := batcher.MutateBatch(r.Context(), batch)
+				for j, idx := range validIdx {
+					if results[j].Err != nil {
+						out[idx] = itemResp{Error: results[j].Err.Error()}
+					} else {
+						rec := results[j].Record
+						out[idx] = itemResp{Durable: true, Token: &vector.Record{ID: rec.ID, Revision: rec.Revision}}
+					}
+				}
+			} else {
+				for j, idx := range validIdx {
+					rec, err := repo.Mutate(r.Context(), batch[j].ID, batch[j].Mutation, batch[j].Deleted)
+					if err != nil {
+						out[idx] = itemResp{Error: err.Error()}
+					} else {
+						out[idx] = itemResp{Durable: true, Token: &vector.Record{ID: rec.ID, Revision: rec.Revision}}
+					}
+				}
+			}
+		}
+		reply(w, 200, map[string]any{"results": out})
+	})
 	mux.HandleFunc("/v1/records", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" {
 			w.WriteHeader(405)

@@ -35,6 +35,14 @@ WORKERS = os.environ.get("BENCH_WORKERS", "128")
 CLIENTS = os.environ.get("BENCH_CLIENTS", "8")
 QUANT = os.environ.get("BENCH_QUANT", "f32")
 PARTITIONS = os.environ.get("BENCH_PARTITIONS", "1")
+WRITE_BLOCK_BYTES = os.environ.get("BENCH_WRITE_BLOCK_BYTES", "4194304")
+PARTITION_DOMAINS = os.environ.get("BENCH_PARTITION_DOMAINS", "true" if int(PARTITIONS) > 1 else "false")
+GROUP_RECORDS = os.environ.get("BENCH_GROUP_RECORDS", "256")
+GROUP_BYTES = os.environ.get("BENCH_GROUP_BYTES", "8388608")
+WRITE_WORKERS = os.environ.get("BENCH_WRITE_WORKERS", "256")
+WRITE_BATCH_WORKERS = os.environ.get("BENCH_WRITE_BATCH_WORKERS", "24")
+WRITE_BATCH_SIZE = os.environ.get("BENCH_WRITE_BATCH_SIZE", "128")
+WRITE_ONLY = os.environ.get("BENCH_WRITE_ONLY", "false")
 
 sys.path.insert(0, str(SOURCE / "tests/integration"))
 sys.argv = [sys.argv[0], BUILD_ARG]
@@ -132,7 +140,10 @@ def main():
             FSTORE_MASTER=addresses[5],
             FSTORE_POOL="vecdb",
             FSTORE_BUCKET="vecdb-e2ebench-objects",
-            FSTORE_WRITE_BLOCK_BYTES="65536",
+            FSTORE_WRITE_BLOCK_BYTES=WRITE_BLOCK_BYTES,
+            FSTORE_PARTITION_DOMAINS=PARTITION_DOMAINS,
+            VECDB_MUTATION_GROUP_RECORDS=GROUP_RECORDS,
+            VECDB_MUTATION_GROUP_BYTES=GROUP_BYTES,
             FSTORE_FHA_VOTERS=",".join(addresses[:5]),
             FSTORE_JOURNAL_LISTEN=journal_addr,
             FSTORE_JOURNAL_ADVERTISE=journal_addr,
@@ -166,6 +177,10 @@ def main():
                 f"-workers={WORKERS}",
                 f"-clients={CLIENTS}",
                 f"-quant={QUANT}",
+                f"-write-workers={WRITE_WORKERS}",
+                f"-write-batch-workers={WRITE_BATCH_WORKERS}",
+                f"-write-batch-size={WRITE_BATCH_SIZE}",
+                f"-write-only={WRITE_ONLY}",
             ], check=False)
             if res.returncode != 0:
                 print("=== vector-server-1.log tail ===", flush=True)
