@@ -72,8 +72,8 @@ class _MockVecDBHandler(BaseHTTPRequestHandler):
         if self.path == "/v1/admin/config" and method == "PATCH":
             self._send_json(200, {"default_ef_search": body.get("default_ef_search", 64)})
             return
-        if self.path == "/v1/admin/fstore/fservers/fs1/drain" and method == "POST":
-            self._send_json(200, {"node_id": "fs1", "draining": body["enabled"]})
+        if self.path == "/v1/admin/fstore/server/state" and method == "POST":
+            self._send_json(200, {"server_id": body["server_id"], "disabled": body["disabled"]})
             return
         if self.path == "/v1/tenants/t1/keys/rotate" and method == "POST":
             self._send_json(200, {"key_id": "k2", "secret": "new-secret", "revoked_key_id": body["old_key_id"]})
@@ -147,8 +147,8 @@ class AdminAndMCPTests(unittest.TestCase):
         self.assertTrue(ov["healthy"])
         cfg = admin.config_set({"default_ef_search": 128})
         self.assertEqual(cfg["default_ef_search"], 128)
-        drain = admin.fstore_fserver_drain("fs1", enabled=True)
-        self.assertTrue(drain["draining"])
+        drain = admin.fstore_fserver_drain("s0", enabled=True)
+        self.assertTrue(drain["disabled"])
         rot = admin.rotate_tenant_key("t1", old_key_id="k1")
         self.assertEqual(rot["revoked_key_id"], "k1")
 

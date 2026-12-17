@@ -147,7 +147,7 @@ func TestRoutePlanFallbackStillChecksOwnerAndNeverAuthorizesMaintenance(t *testi
 			delete(db.data, string(coord.ownerKey("a")))
 		}
 		visited = nil
-		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Millisecond)
 		_, err := p.replicaCall(ctx, op, Search{})
 		cancel()
 		if err == nil || len(visited) != 0 {

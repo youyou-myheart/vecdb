@@ -58,6 +58,8 @@ func newFakeRepo() (*Repository, *fakeDB) {
 	db := &fakeDB{data: map[string][]byte{}}
 	r := &Repository{Prefix: "test/", Dimension: 2}
 	r.beginTxn = func() (transactionAPI, error) {
+		db.mu.Lock()
+		defer db.mu.Unlock()
 		if db.beginErr != nil {
 			return nil, db.beginErr
 		}
@@ -74,6 +76,8 @@ func (f *fakeTx) Get(ctx context.Context, k []byte) ([]byte, error) {
 	if e := ctx.Err(); e != nil {
 		return nil, e
 	}
+	f.db.mu.Lock()
+	defer f.db.mu.Unlock()
 	if f.db.getFail != "" && strings.Contains(string(k), f.db.getFail) {
 		return nil, injected
 	}
@@ -81,20 +85,29 @@ func (f *fakeTx) Get(ctx context.Context, k []byte) ([]byte, error) {
 	if !ok {
 		return nil, tikverr.ErrNotExist
 	}
-	return v, nil
+	return append([]byte(nil), v...), nil
 }
 func (f *fakeTx) Set(k, v []byte) error {
+	f.db.mu.Lock()
+	setFail := f.db.setFail
+	f.db.mu.Unlock()
 	f.sets++
-	if f.sets == f.db.setFail {
+	if f.sets == setFail {
 		return injected
 	}
-	f.staged[string(k)] = append([]byte(nil), v...)
+	if v == nil {
+		f.staged[string(k)] = nil
+	} else {
+		f.staged[string(k)] = append([]byte(nil), v...)
+	}
 	return nil
 }
 func (f *fakeTx) Commit(ctx context.Context) error {
 	if e := ctx.Err(); e != nil {
 		return e
 	}
+	f.db.mu.Lock()
+	defer f.db.mu.Unlock()
 	if f.db.commitErr != nil && !f.db.committedDespiteError {
 		return f.db.commitErr
 	}
@@ -116,6 +129,8 @@ func (f *fakeTx) Rollback() error {
 	return nil
 }
 func (f *fakeTx) Iter(start, end []byte) (iteratorAPI, error) {
+	f.db.mu.Lock()
+	defer f.db.mu.Unlock()
 	if f.db.iterErr != nil {
 		return nil, f.db.iterErr
 	}
@@ -128,7 +143,7 @@ func (f *fakeTx) Iter(start, end []byte) (iteratorAPI, error) {
 	sort.Strings(keys)
 	values := [][]byte{}
 	for _, k := range keys {
-		values = append(values, f.db.data[k])
+		values = append(values, append([]byte(nil), f.db.data[k]...))
 	}
 	return &fakeIter{values: values, keys: keys, err: f.db.nextErr}, nil
 }
@@ -139,6 +154,8 @@ func (f *fakeTx) Last(ctx context.Context, start, end []byte) ([]byte, []byte, e
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
+	f.db.mu.Lock()
+	defer f.db.mu.Unlock()
 	if f.db.iterErr != nil {
 		return nil, nil, f.db.iterErr
 	}
@@ -151,7 +168,7 @@ func (f *fakeTx) Last(ctx context.Context, start, end []byte) ([]byte, []byte, e
 	if last == "" {
 		return nil, nil, tikverr.ErrNotExist
 	}
-	return []byte(last), f.db.data[last], nil
+	return []byte(last), append([]byte(nil), f.db.data[last]...), nil
 }
 
 func (f *fakeTx) FirstKey(ctx context.Context, start, end []byte) ([]byte, error) {

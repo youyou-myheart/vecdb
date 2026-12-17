@@ -112,6 +112,9 @@ func TestDataProgressRPCRejectsWrongOwnerWithoutStorage(t *testing.T) {
 }
 
 func TestDataProgressRejectsMismatchedSampleAndBoundsOfflineWait(t *testing.T) {
+	origTimeout := dataProgressProbeTimeout
+	dataProgressProbeTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { dataProgressProbeTimeout = origTimeout })
 	f, c, owner := routedFixture(t)
 	old := DataProgress{Known: true, Fresh: true, OwnerAvailable: true, Owner: owner,
 		Head: 10, Completed: 7, ObservedEpoch: owner.Epoch, ObservedAtMS: time.Now().UnixMilli()}

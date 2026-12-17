@@ -33,6 +33,8 @@ func (b *mutationGroup) dataProgress() (DataProgress, error) {
 	return d, nil
 }
 
+var dataProgressProbeTimeout = time.Second
+
 func (c *ClusterService) dataProgress(ctx context.Context) (map[string]DataProgress, error) {
 	ids := make([]DataPartitionID, 0, len(c.data))
 	keys := make([][]byte, 0, len(c.data))
@@ -66,7 +68,7 @@ func (c *ClusterService) dataProgress(ctx context.Context) (map[string]DataProgr
 	results := make([]DataProgress, len(ids))
 	// A stopped Worker must not hold the entire status request for its lease
 	// duration. Bound the whole probe phase, including queued RPCs.
-	probeCtx, cancel := context.WithTimeout(ctx, time.Second)
+	probeCtx, cancel := context.WithTimeout(ctx, dataProgressProbeTimeout)
 	defer cancel()
 	var tasks errgroup.Group
 	tasks.SetLimit(8)

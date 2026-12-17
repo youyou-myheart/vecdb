@@ -306,3 +306,144 @@ func TestBinaryQuantization768DMemoryAndRecall(t *testing.T) {
 		t.Fatalf("post-rebuild BQ search: %v", err)
 	}
 }
+
+func TestMultiPartitionHybridBM25AndFilterClauses(t *testing.T) {
+	ctx := context.Background()
+	root, _ := newFakeRepo()
+	root.Dimension = 4
+	p, err := OpenPartitionedService(ctx, root, partitionObjects(), 3)
+	if err != nil {
+		t.Fatalf("OpenPartitionedService: %v", err)
+	}
+	items := []BatchMutationItem{
+		{ID: "mp-1", Mutation: Mutation{RequestID: "r1", Vector: []float64{1, 0, 0, 0}, Payload: map[string]string{"tier": "gold", "score": "90", "body": "gardening flowers"}}},
+		{ID: "mp-2", Mutation: Mutation{RequestID: "r2", Vector: []float64{0.92, 0.39, 0, 0}, Payload: map[string]string{"tier": "gold", "score": "85", "body": "fstore raft snapshot recovery"}}},
+		{ID: "mp-3", Mutation: Mutation{RequestID: "r3", Vector: []float64{0, 1, 0, 0}, Payload: map[string]string{"tier": "silver", "score": "40", "body": "fstore raft guide"}}},
+		{ID: "mp-4", Mutation: Mutation{RequestID: "r4", Vector: []float64{0, 0, 1, 0}, Payload: map[string]string{"tier": "bronze", "body": "no score field"}}},
+	}
+	for _, r := range p.MutateBatch(ctx, items) {
+		if r.Err != nil {
+			t.Fatalf("MutateBatch: %v", r.Err)
+		}
+	}
+	if err := p.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+
+	// Cross-partition hybrid RRF + eq/gt/lte clauses
+	hits, err := p.SearchContext(ctx, Search{
+		Vector:      []float64{1, 0, 0, 0},
+		QueryText:   "fstore raft snapshot",
+		HybridAlpha: 0.5,
+		RRFK:        60,
+		K:           3,
+		FilterClauses: []FilterClause{
+			{Field: "tier", Op: FilterOpEq, Value: "gold"},
+			{Field: "score", Op: FilterOpGt, Value: "80"},
+			{Field: "score", Op: FilterOpLte, Value: "95"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("multi-partition hybrid search: %v", err)
+	}
+	if len(hits) != 2 || hits[0].ID != "mp-2" {
+		t.Fatalf("expected mp-2 top hit across partitions, got %+v", hits)
+	}
+
+	// Validation edge cases: empty field, empty 'in', invalid hybrid_alpha, invalid rrf_k
+	for _, bad := range []Search{
+		{Vector: []float64{1, 0, 0, 0}, K: 2, FilterClauses: []FilterClause{{Field: "", Op: FilterOpEq, Value: "x"}}},
+		{Vector: []float64{1, 0, 0, 0}, K: 2, FilterClauses: []FilterClause{{Field: "tier", Op: FilterOpIn}}},
+		{Vector: []float64{1, 0, 0, 0}, QueryText: "raft", HybridAlpha: 1.5, K: 2},
+		{Vector: []float64{1, 0, 0, 0}, QueryText: "raft", RRFK: -1, K: 2},
+	} {
+		if _, err := p.SearchContext(ctx, bad); err == nil {
+			t.Fatalf("expected validation error for %+v", bad)
+		}
+	}
+}
+
+func TestBM25UpdateDeleteAndGrowingFlatBQDeltaRollback(t *testing.T) {
+	// 1) GrowingFlat + QuantBQ + BM25 update/delete lifecycle
+	cfg := DefaultIndexConfig()
+	cfg.Metric = MetricCosine
+	cfg.Quantization = QuantBQ
+	cfg.ExactThreshold = 2
+	idx, err := NewHNSWIndex(4, cfg)
+	if err != nil {
+		t.Fatalf("NewHNSWIndex: %v", err)
+	}
+	idx.EnableGrowingFlat(4)
+	defer idx.StopGrowingSeal()
+
+	if err := idx.Apply([]Record{
+		{ID: "g1", Revision: 1, Vector: []float64{1, 0, 0, 0}, Payload: map[string]string{"text": "alpha beta"}},
+		{ID: "g2", Revision: 1, Vector: []float64{0, 1, 0, 0}, Payload: map[string]string{"text": "gamma delta"}},
+	}); err != nil {
+		t.Fatalf("Apply growing: %v", err)
+	}
+	// Update g1 text to remove "alpha" and add "omega"; delete g2.
+	if err := idx.Apply([]Record{
+		{ID: "g1", Revision: 2, Vector: []float64{1, 0, 0, 0}, Payload: map[string]string{"text": "omega beta"}},
+		{ID: "g2", Revision: 2, Deleted: true},
+	}); err != nil {
+		t.Fatalf("Apply update/delete: %v", err)
+	}
+	if err := idx.FlushGrowing(); err != nil {
+		t.Fatalf("FlushGrowing: %v", err)
+	}
+	if hits, err := idx.Search(Search{QueryText: "alpha", K: 5}); err != nil || len(hits) != 0 {
+		t.Fatalf("stale term 'alpha' should not match after update: %+v, err=%v", hits, err)
+	}
+	if hits, err := idx.Search(Search{QueryText: "gamma", K: 5}); err != nil || len(hits) != 0 {
+		t.Fatalf("deleted doc 'gamma' should not match: %+v, err=%v", hits, err)
+	}
+	if hits, err := idx.Search(Search{QueryText: "omega", K: 5}); err != nil || len(hits) != 1 || hits[0].ID != "g1" {
+		t.Fatalf("expected updated term 'omega' to match g1, got %+v, err=%v", hits, err)
+	}
+
+	// 2) GraphDelta GenerateDelta / PrepareDelta / ApplyDelta (forward & reverse rollback) with BQ + BM25
+	dIdx, err := NewHNSWIndex(4, cfg)
+	if err != nil {
+		t.Fatalf("NewHNSWIndex delta: %v", err)
+	}
+	if err := dIdx.Apply([]Record{
+		{ID: "b1", Revision: 1, Vector: []float64{1, 0, 0, 0}, Payload: map[string]string{"text": "initial term"}},
+	}); err != nil {
+		t.Fatalf("seed Apply: %v", err)
+	}
+	delta, err := dIdx.GenerateDelta([]Record{
+		{ID: "b1", Revision: 2, Vector: []float64{0, 1, 0, 0}, Payload: map[string]string{"text": "mutated term"}},
+		{ID: "b2", Revision: 1, Vector: []float64{0, 0, 1, 0}, Payload: map[string]string{"text": "brandnew keyword"}},
+	})
+	if err != nil {
+		t.Fatalf("GenerateDelta: %v", err)
+	}
+	if err := dIdx.PrepareDelta(delta); err != nil {
+		t.Fatalf("PrepareDelta: %v", err)
+	}
+	// After PrepareDelta (which applies & rolls back), brandnew keyword must NOT exist.
+	if hits, err := dIdx.Search(Search{QueryText: "brandnew", K: 5}); err != nil || len(hits) != 0 {
+		t.Fatalf("expected rolled-back PrepareDelta not to expose 'brandnew': %+v, err=%v", hits, err)
+	}
+	// Apply forward -> brandnew visible; apply reverse -> rolled back cleanly.
+	if err := dIdx.ApplyDelta(delta, false); err != nil {
+		t.Fatalf("ApplyDelta forward: %v", err)
+	}
+	if hits, err := dIdx.Search(Search{QueryText: "brandnew", K: 5}); err != nil || len(hits) != 1 || hits[0].ID != "b2" {
+		t.Fatalf("expected 'brandnew' after forward ApplyDelta: %+v, err=%v", hits, err)
+	}
+	if err := dIdx.ApplyDelta(delta, true); err != nil {
+		t.Fatalf("ApplyDelta reverse: %v", err)
+	}
+	if hits, err := dIdx.Search(Search{QueryText: "initial", K: 5}); err != nil || len(hits) != 1 || hits[0].ID != "b1" {
+		t.Fatalf("expected 'initial' restored after reverse ApplyDelta: %+v, err=%v", hits, err)
+	}
+
+	// Cover quantizeBQFloat64 + L2 BQ distance directly
+	bv1 := quantizeBQFloat64([]float64{1, -1, 1, -1})
+	bv2 := quantizeBQFloat64([]float64{1, 1, 1, -1})
+	if d := bqDistance(MetricL2, bv1, bv2); math.Abs(d-0.25) > 1e-9 {
+		t.Fatalf("expected normalized Hamming distance 0.25, got %v", d)
+	}
+}

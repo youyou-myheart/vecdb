@@ -203,7 +203,9 @@ func TestFollowerRouteNeverFallsBackToPublisher(t *testing.T) {
 		}
 		return nil, errors.New("follower unreachable")
 	})
-	if _, err = c.FollowerSearch(f.ctx, Search{Vector: []float64{1, 2}, K: 1}); err == nil {
+	ctx, cancel := context.WithTimeout(f.ctx, 120*time.Millisecond)
+	defer cancel()
+	if _, err = c.FollowerSearch(ctx, Search{Vector: []float64{1, 2}, K: 1}); err == nil {
 		t.Fatal("unavailable follower was hidden")
 	}
 }

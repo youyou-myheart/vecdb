@@ -59,6 +59,7 @@ type followerReadQueue struct {
 	cancel                                          context.CancelFunc
 	done                                            chan struct{}
 	capture                                         func(context.Context) (GraphPosition, error)
+	captureTimeout                                  time.Duration
 	observe                                         func(string, time.Duration, error)
 	observeBatch                                    func(int, error)
 	completed, timedOut, canceled, rejected, failed uint64
@@ -67,7 +68,7 @@ type followerReadQueue struct {
 func newFollowerReadQueue(pos GraphPosition, capture func(context.Context) (GraphPosition, error)) *followerReadQueue {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &followerReadQueue{pending: make(map[*followerWaiter]struct{}), position: pos,
-		wake: make(chan struct{}, 1), results: make(chan *followerBatch, 1), done: make(chan struct{}), ctx: ctx, cancel: cancel, capture: capture}
+		wake: make(chan struct{}, 1), results: make(chan *followerBatch, 1), done: make(chan struct{}), ctx: ctx, cancel: cancel, capture: capture, captureTimeout: followerCaptureTimeout}
 }
 func (q *followerReadQueue) signal() {
 	select {
@@ -255,7 +256,11 @@ func (q *followerReadQueue) run() {
 				b.requests = append(b.requests, r)
 			}
 			if len(b.requests) > 0 {
-				ctx, cancel := context.WithTimeout(q.ctx, followerCaptureTimeout)
+				timeout := q.captureTimeout
+				if timeout <= 0 {
+					timeout = followerCaptureTimeout
+				}
+				ctx, cancel := context.WithTimeout(q.ctx, timeout)
 				b.cancel, b.started = cancel, time.Now()
 				for _, r := range b.requests {
 					r.batch = b

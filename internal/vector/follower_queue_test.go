@@ -185,6 +185,7 @@ func TestFollowerQueueCapacityAndCleanup(t *testing.T) {
 func TestFollowerQueueCaptureTimeoutAndHashMismatch(t *testing.T) {
 	t.Run("leader_unreachable", func(t *testing.T) {
 		q := newFollowerReadQueue(GraphPosition{}, func(ctx context.Context) (GraphPosition, error) { <-ctx.Done(); return GraphPosition{}, ctx.Err() })
+		q.captureTimeout = 50 * time.Millisecond
 		go q.run()
 		defer q.close()
 		p := followerResult(t, asyncFollowerWait(q, context.Background()))

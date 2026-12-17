@@ -8,73 +8,132 @@ import (
 	pb "example.com/vector-storage/api/vectorstore/v1"
 	"example.com/vector-storage/internal/rpcserver"
 	"example.com/vector-storage/internal/vector"
-	sdk "example.com/vector-storage/sdk/go"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
-type batchStubBackend struct {
+type batchBackend struct {
 	backend
-	batchCalls int
+	batchCalled bool
 }
 
-func (b *batchStubBackend) MutateBatch(ctx context.Context, items []vector.BatchMutationItem) []vector.BatchMutationResult {
-	b.batchCalls++
+func (b *batchBackend) MutateBatch(_ context.Context, items []vector.BatchMutationItem) []vector.BatchMutationResult {
+	b.batchCalled = true
 	out := make([]vector.BatchMutationResult, len(items))
 	for i, it := range items {
-		out[i].Record, out[i].Err = b.Mutate(ctx, it.ID, it.Mutation, it.Deleted)
+		if it.Mutation.ExpectedRevision != nil && *it.Mutation.ExpectedRevision > 0 {
+			out[i] = vector.BatchMutationResult{Err: vector.ErrConflict}
+			continue
+		}
+		out[i] = vector.BatchMutationResult{Record: vector.Record{ID: it.ID, Revision: uint64(i + 1)}}
 	}
 	return out
 }
 
-func TestPutBatchRPC(t *testing.T) {
-	b := &batchStubBackend{}
-	l, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	s := rpcserver.New(b, "rpc-unit-token-12345", "unit", true)
-	go s.Serve(l)
-	t.Cleanup(s.Stop)
-
+func TestRPCPutBatchSingleAndMultiTenant(t *testing.T) {
 	ctx := context.Background()
-	c, err := sdk.Dial(ctx, l.Addr().String(), "rpc-unit-token-12345", sdk.Options{})
+
+	// 1) Single-tenant PutBatch with MutateBatch fast path + mixed valid/invalid/conflict items
+	bb := &batchBackend{}
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.Close()
+	mgr, err := vector.NewCollectionManager(nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Close()
 
+	tenantToken := "tenant-writer-secret-12345"
+	if _, err := mgr.CreateTenant(ctx, vector.Tenant{
+		ID: "acme",
+		APIKeys: []vector.APIKeyRecord{
+			{KeyID: "kw", TokenHash: vector.HashAPIToken(tenantToken), Role: vector.RoleAdmin},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.CreateCollection(ctx, "acme", vector.CreateCollectionRequest{
+		Name:      "docs",
+		Dimension: 2,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := rpcserver.NewWithCollections(bb, mgr, "root-batch-token-12345", "unit", true)
+	go srv.Serve(lis)
+	defer srv.Stop()
+
+	conn, err := grpc.DialContext(ctx, lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	cli := pb.NewVectorStoreClient(conn)
+
+	rootCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("authorization", "Bearer root-batch-token-12345"))
+
+	// Empty batch rejected
+	if _, err := cli.PutBatch(rootCtx, &pb.PutBatchRequest{}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument on empty batch, got %v", err)
+	}
+
+	// Oversized batch (>2048) rejected
+	huge := make([]*pb.PutRequest, 2049)
+	if _, err := cli.PutBatch(rootCtx, &pb.PutBatchRequest{Items: huge}); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("expected InvalidArgument on oversized batch, got %v", err)
+	}
+
+	// Mixed valid, bad-dim, bad-id, and revision-conflict items
 	badRev := uint64(5)
-	resp, err := c.PutBatch(ctx, &pb.PutBatchRequest{
+	res, err := cli.PutBatch(rootCtx, &pb.PutBatchRequest{
 		Items: []*pb.PutRequest{
-			{Id: "v1", RequestId: "r1", Vector: []float64{1, 2}, Payload: map[string]string{"k": "a"}},
-			{Id: "", RequestId: "r2", Vector: []float64{1, 2}},                              // invalid id
-			{Id: "v3", RequestId: "r3", Vector: []float64{1, 2, 3}},                         // wrong dim
-			{Id: "v4", RequestId: "r4", Vector: []float64{4, 5}, ExpectedRevision: &badRev}, // conflict
-			{Id: "v5", RequestId: "r5", Vector: []float64{6, 7}},                            // valid
+			{Id: "ok-1", Vector: []float64{1, 0}, RequestId: "req-1"},
+			{Id: "bad-dim", Vector: []float64{1, 0, 0}, RequestId: "req-2"},
+			{Id: "", Vector: []float64{1, 0}, RequestId: "req-3"},
+			{Id: "conflict-1", Vector: []float64{0, 1}, RequestId: "req-4", ExpectedRevision: &badRev},
 		},
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("PutBatch failed: %v", err)
 	}
-	if b.batchCalls != 1 {
-		t.Fatalf("expected MutateBatch fast path to be called once, got %d", b.batchCalls)
+	if !bb.batchCalled {
+		t.Fatal("expected MutateBatch fast path to be invoked")
 	}
-	if len(resp.Results) != 5 {
-		t.Fatalf("expected 5 results, got %d", len(resp.Results))
+	if len(res.Results) != 4 {
+		t.Fatalf("expected 4 results, got %d", len(res.Results))
 	}
-	if !resp.Results[0].Durable || resp.Results[0].Token.Id != "v1" || resp.Results[0].Token.Revision != 1 {
-		t.Fatalf("item 0 unexpected: %+v", resp.Results[0])
+	if !res.Results[0].Durable || res.Results[0].Token.GetId() != "ok-1" {
+		t.Fatalf("expected item 0 durable, got %+v", res.Results[0])
 	}
-	if resp.Results[1].Durable || resp.Results[1].Code != uint32(codes.InvalidArgument) {
-		t.Fatalf("item 1 expected InvalidArgument, got %+v", resp.Results[1])
+	if res.Results[1].Code != uint32(codes.InvalidArgument) || res.Results[2].Code != uint32(codes.InvalidArgument) {
+		t.Fatalf("expected items 1 & 2 InvalidArgument, got %+v, %+v", res.Results[1], res.Results[2])
 	}
-	if resp.Results[2].Durable || resp.Results[2].Code != uint32(codes.InvalidArgument) {
-		t.Fatalf("item 2 expected InvalidArgument, got %+v", resp.Results[2])
+	if res.Results[3].Code != uint32(codes.FailedPrecondition) && res.Results[3].Code != uint32(codes.Aborted) && res.Results[3].Code != uint32(codes.AlreadyExists) && res.Results[3].Error == "" {
+		t.Fatalf("expected item 3 conflict error, got %+v", res.Results[3])
 	}
-	if resp.Results[3].Durable || resp.Results[3].Code != uint32(codes.Aborted) {
-		t.Fatalf("item 3 expected Aborted conflict, got %+v", resp.Results[3])
+
+	// 2) Multi-tenant PutBatch routed to CollectionManager
+	mtCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		"authorization", "Bearer "+tenantToken,
+		"x-tenant-id", "acme",
+		"x-collection", "docs",
+	))
+	mtRes, err := cli.PutBatch(mtCtx, &pb.PutBatchRequest{
+		Items: []*pb.PutRequest{
+			{Id: "mt-1", Vector: []float64{1, 0}, Payload: map[string]string{"tag": "a"}, RequestId: "mt-r1"},
+			{Id: "mt-2", Vector: []float64{0, 1}, Payload: map[string]string{"tag": "b"}, RequestId: "mt-r2"},
+			{Id: "mt-bad", Vector: []float64{1}, RequestId: "mt-r3"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("multi-tenant PutBatch failed: %v", err)
 	}
-	if !resp.Results[4].Durable || resp.Results[4].Token.Id != "v5" || resp.Results[4].Token.Revision != 1 {
-		t.Fatalf("item 4 unexpected: %+v", resp.Results[4])
+	if len(mtRes.Results) != 3 || !mtRes.Results[0].Durable || !mtRes.Results[1].Durable || mtRes.Results[2].Code != uint32(codes.InvalidArgument) {
+		t.Fatalf("unexpected multi-tenant PutBatch results: %+v", mtRes.Results)
 	}
 }

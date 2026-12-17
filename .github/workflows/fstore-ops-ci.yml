@@ -30,18 +30,25 @@ jobs:
             echo "$unformatted"
             exit 1
           fi
-      - name: Go build & unit tests (race detector on core packages)
+      - name: Go build & unit tests (race detector + full internal/vector suite)
         run: |
-          CGO_ENABLED=1 go test -race -count=1 ./internal/blobstate ./internal/rpcserver ./cmd/vector-server ./cmd/vectorctl ./sdk/go
-          CGO_ENABLED=1 go test -count=1 -run "TestBinaryRecordCodec|TestRuntimeController|TestAuditLogger|TestHNSWGrowingFlat|TestCollectionManagerGroupCommit|TestRepository|TestPartition|TestList" ./internal/vector
+          CGO_ENABLED=1 go test -race -count=1 ./internal/ann ./internal/blobstate ./internal/rpcserver ./cmd/vector-server ./cmd/vectorctl ./sdk/go
+          CGO_ENABLED=1 go test -count=1 ./internal/vector
           CGO_ENABLED=1 go build ./cmd/vector-server ./cmd/vectorctl ./scripts/e2ebench ./scripts/fstore-catchupbench
       - name: Native C++ HNSW ThreadSanitizer check
         run: bash scripts/native-check.sh
-      - name: Python ops & benchmark scripts syntax check
+      - name: Python syntax, SDK/MCP/backup unit tests, and deploy asset validation
         run: |
           python3 -m py_compile \
             scripts/fstore-onebox.py \
             scripts/fstore-e2ebench.py \
             scripts/fstore-perf-limits.py \
             scripts/fstore-ops-verify.py \
-            scripts/fstore-chaos-verify.py
+            scripts/fstore-chaos-verify.py \
+            scripts/vecdb-backup.py \
+            sdk/python/mcp_server.py \
+            sdk/python/vectorstore/http_client.py \
+            sdk/python/vectorstore/__init__.py
+          python3 -m unittest discover -s sdk/python/tests -p 'test_admin_and_mcp.py' -v
+          python3 -m unittest discover -s scripts -p 'test_vecdb_backup.py' -v
+          python3 -c 'import json, pathlib; d = json.loads(pathlib.Path("deploy/grafana/dashboards/vecdb-fstore-overview.json").read_text()); assert len(d["panels"]) >= 8'

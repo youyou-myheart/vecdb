@@ -283,47 +283,66 @@ class AdminClient(HTTPClient):
     def audit(self, *, limit: int = 50, timeout: Optional[float] = None) -> Dict[str, Any]:
         return self._request("GET", "/v1/admin/audit", params={"limit": limit}, timeout=timeout)
 
+    def fstore_status(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:
+        return self._request("GET", "/v1/admin/fstore/status", timeout=timeout)
+
     def fstore_overview(self, *, timeout: Optional[float] = None) -> Dict[str, Any]:
-        return self._request("GET", "/v1/admin/fstore/overview", timeout=timeout)
+        """Alias for fstore_status()."""
+        return self.fstore_status(timeout=timeout)
+
+    def fstore_server_state(
+        self, server_id: str, *, disabled: bool, timeout: Optional[float] = None
+    ) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/admin/fstore/server/state",
+            body={"server_id": server_id, "disabled": bool(disabled)},
+            timeout=timeout,
+        )
 
     def fstore_fserver_drain(
         self, node_id: str, *, enabled: bool, timeout: Optional[float] = None
     ) -> Dict[str, Any]:
-        nid = urllib.parse.quote(node_id, safe="")
-        return self._request(
-            "POST", f"/v1/admin/fstore/fservers/{nid}/drain", body={"enabled": bool(enabled)}, timeout=timeout
-        )
+        return self.fstore_server_state(node_id, disabled=enabled, timeout=timeout)
 
     def fstore_fserver_traffic(
         self,
         node_id: str,
         *,
-        disable_read: Optional[bool] = None,
-        disable_write: Optional[bool] = None,
+        bytes_per_second: int,
         timeout: Optional[float] = None,
     ) -> Dict[str, Any]:
-        nid = urllib.parse.quote(node_id, safe="")
-        body: Dict[str, Any] = {}
-        if disable_read is not None:
-            body["disable_read"] = bool(disable_read)
-        if disable_write is not None:
-            body["disable_write"] = bool(disable_write)
-        return self._request("POST", f"/v1/admin/fstore/fservers/{nid}/traffic", body=body, timeout=timeout)
-
-    def fstore_fserver_recovery(
-        self, node_id: str, *, enabled: bool, timeout: Optional[float] = None
-    ) -> Dict[str, Any]:
-        nid = urllib.parse.quote(node_id, safe="")
         return self._request(
-            "POST", f"/v1/admin/fstore/fservers/{nid}/recovery", body={"enabled": bool(enabled)}, timeout=timeout
+            "POST",
+            "/v1/admin/fstore/server/traffic",
+            body={"server_id": node_id, "bytes_per_second": int(bytes_per_second)},
+            timeout=timeout,
         )
 
-    def fstore_fmeta_probe(
-        self, node_id: str, *, key: str, timeout: Optional[float] = None
+    def fstore_fmeta_drain(
+        self, node_id: str, *, draining: bool, timeout: Optional[float] = None
     ) -> Dict[str, Any]:
-        nid = urllib.parse.quote(node_id, safe="")
         return self._request(
-            "POST", f"/v1/admin/fstore/fmetas/{nid}/probe", body={"key": key}, timeout=timeout
+            "POST",
+            "/v1/admin/fstore/fmeta/drain",
+            body={"node_id": node_id, "draining": bool(draining)},
+            timeout=timeout,
+        )
+
+    def fstore_recovery_pause(self, *, paused: bool, timeout: Optional[float] = None) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/admin/fstore/recovery/pause",
+            body={"paused": bool(paused)},
+            timeout=timeout,
+        )
+
+    def fstore_probe(self, *, server_id: str = "", timeout: Optional[float] = None) -> Dict[str, Any]:
+        return self._request(
+            "POST",
+            "/v1/admin/fstore/probe",
+            body={"server_id": server_id},
+            timeout=timeout,
         )
 
     def rotate_tenant_key(
