@@ -42,6 +42,13 @@ Output: JSON on stdout; errors on stderr and nonzero exit. Global options preced
   record delete --id ID --revision N --request-id KEY
   search --vector '[1,2,3]' --k 10 [--filter '{"tag":"a"}'] [--exact]
          [--visible-id ID --visible-revision N] [--ef-search N] [--follower]
+  ops overview | partitions | partition sync|checkpoint|rebuild --id N
+  ops config get | set [--read-only true|false] [--default-ef-search N] [--slow-query-ms N]
+                       [--slow-write-ms N] [--mutation-group-records N] [--mutation-group-bytes N] [--sync-interval-ms N]
+  ops readonly enable|disable [--reason TEXT]
+  ops audit [--limit 50] [--action NAME] | metrics [--scope local]
+  fstore status | server drain|undrain|traffic --id ID [--bytes-per-sec N]
+  fstore fmeta drain|undrain --id ID | recovery pause|resume | probe [--id ID]
 JSON arguments support @file. update replaces the whole vector and payload.
 search means nearest neighbors by squared L2 distance, not most recently inserted records.
 `
@@ -107,7 +114,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 	method, path := "GET", ""
 	var body any
 	field := ""
+	rawText := false
 	switch args[0] {
+	case "ops":
+		var err error
+		method, path, body, rawText, err = parseOpsCommand(args[1:], stderr)
+		if err != nil {
+			return err
+		}
+	case "fstore":
+		var err error
+		method, path, body, err = parseFStoreCommand(args[1:], stderr)
+		if err != nil {
+			return err
+		}
 	case "consumer":
 		if len(args) < 2 {
 			return errors.New("consumer action required")
@@ -394,6 +414,10 @@ func run(args []string, stdout, stderr io.Writer) error {
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		return fmt.Errorf("HTTP %d: %s", response.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	if rawText {
+		_, err = stdout.Write(raw)
+		return err
 	}
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader(raw))

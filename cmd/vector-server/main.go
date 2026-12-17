@@ -114,6 +114,29 @@ func main() {
 	}
 	var service runningService
 	var cluster *vector.ClusterService
+	var partSvc *vector.PartitionedService
+	storageBackend := env("STORAGE_BACKEND", "tikv")
+	startedAt := time.Now()
+	groupRecordsInit, _ := strconv.Atoi(env("VECDB_MUTATION_GROUP_RECORDS", "0"))
+	groupBytesInit, _ := strconv.Atoi(env("VECDB_MUTATION_GROUP_BYTES", "0"))
+	slowQueryMS, _ := strconv.ParseInt(env("SLOW_QUERY_MS", "0"), 10, 64)
+	slowWriteMS, _ := strconv.ParseInt(env("SLOW_WRITE_MS", "0"), 10, 64)
+	syncIntervalInit, _ := strconv.ParseInt(env("SYNC_INTERVAL_MS", "500"), 10, 64)
+	runtimeCtrl := vector.NewRuntimeController(vector.RuntimeConfig{
+		ReadOnly:             env("READ_ONLY", "false") == "true" || env("READ_ONLY", "0") == "1",
+		SlowQueryMS:          slowQueryMS,
+		SlowWriteMS:          slowWriteMS,
+		MutationGroupRecords: groupRecordsInit,
+		MutationGroupBytes:   groupBytesInit,
+		SyncIntervalMS:       syncIntervalInit,
+	}, func(maxRecords, maxBytes int) {
+		repo.SetMutationGroupLimits(maxRecords, maxBytes)
+	})
+	auditLog, auditErr := vector.NewAuditLogger(1000, os.Getenv("AUDIT_LOG_FILE"))
+	if auditErr != nil {
+		log.Fatal(auditErr)
+	}
+	defer auditLog.Close()
 	grpcAddr := os.Getenv("GRPC_LISTEN_ADDR")
 	routedWorker := clusterMode && os.Getenv("CLUSTER_ROUTING_FILE") != "" && slices.ContainsFunc(strings.Split(env("ROLES", "master,gateway,worker"), ","), func(role string) bool { return strings.TrimSpace(role) == vector.RoleWorker })
 	if routedWorker && grpcAddr == "" {
@@ -185,22 +208,30 @@ func main() {
 			defer cluster.Close()
 		}
 	} else {
-		service, e = vector.OpenPartitionedServiceWithIndexPolicy(ctx, repo, objects, partitions, indexPolicy)
+		partSvc, e = vector.OpenPartitionedServiceWithIndexPolicy(ctx, repo, objects, partitions, indexPolicy)
+		if e == nil {
+			partSvc.SetRuntimeController(runtimeCtrl)
+			service = partSvc
+		}
 	}
 	if e != nil {
 		log.Fatal(e)
+	}
+	if cluster != nil {
+		cluster.SetRuntimeController(runtimeCtrl)
 	}
 	// Routed replicas start an ownership-scoped event consumer when loaded.
 	// Legacy pull-based indexes still use the periodic synchronization loop.
 	if cluster == nil || !cluster.EventDrivenIndexing() {
 		go func() {
-			ticker := time.NewTicker(500 * time.Millisecond)
-			defer ticker.Stop()
 			for {
+				interval := time.Duration(runtimeCtrl.SyncIntervalMS()) * time.Millisecond
+				timer := time.NewTimer(interval)
 				select {
 				case <-ctx.Done():
+					timer.Stop()
 					return
-				case <-ticker.C:
+				case <-timer.C:
 					c, cancel := context.WithTimeout(ctx, 10*time.Second)
 					var e error
 					if cluster != nil {
@@ -233,7 +264,16 @@ func main() {
 			}
 		}
 	}()
-	var handler http.Handler = newHandler(service, service, dim, token, env("NAMESPACE", "demo/default"))
+	adminCfg := &adminControlConfig{
+		Namespace:        env("NAMESPACE", "demo/default"),
+		StorageBackend:   storageBackend,
+		Runtime:          runtimeCtrl,
+		Audit:            auditLog,
+		FStoreMasterHTTP: os.Getenv("FSTORE_MASTER_ADMIN"),
+		FStoreAdminToken: os.Getenv("FSTORE_ADMIN_TOKEN"),
+		StartedAt:        startedAt,
+	}
+	var handler http.Handler = newHandlerWithAdmin(service, service, dim, token, env("NAMESPACE", "demo/default"), adminCfg)
 	mgr, mgrErr := vector.NewCollectionManager(repo, objects, nil)
 	if mgrErr != nil {
 		log.Fatal(mgrErr)

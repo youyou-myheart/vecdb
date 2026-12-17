@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/google/uuid"
 	tikverr "github.com/tikv/client-go/v2/error"
@@ -141,6 +142,7 @@ type PartitionedService struct {
 	data      map[DataPartitionID]*Repository
 	indexes   map[IndexPartitionID]PartitionIndex
 	dimension int
+	runtime   *RuntimeController
 }
 
 func OpenPartitionedService(ctx context.Context, root *Repository, objects ObjectAPI, count int) (*PartitionedService, error) {
@@ -204,12 +206,29 @@ func (p *PartitionedService) Get(ctx context.Context, id string) (Record, error)
 	return p.data[p.router.DataForID(id)].Get(ctx, id)
 }
 func (p *PartitionedService) Mutate(ctx context.Context, id string, m Mutation, deleted bool) (Record, error) {
-	return p.data[p.router.DataForID(id)].Mutate(ctx, id, m, deleted)
+	if err := p.runtime.CheckWritable(); err != nil {
+		return Record{}, err
+	}
+	t0 := time.Now()
+	rec, err := p.data[p.router.DataForID(id)].Mutate(ctx, id, m, deleted)
+	p.maybeLogSlow("write", time.Since(t0), "op", "mutate", "id", id, "deleted", deleted)
+	return rec, err
 }
 func (p *PartitionedService) MutateBatch(ctx context.Context, items []BatchMutationItem) []BatchMutationResult {
 	if len(items) == 0 {
 		return nil
 	}
+	if err := p.runtime.CheckWritable(); err != nil {
+		out := make([]BatchMutationResult, len(items))
+		for i := range out {
+			out[i].Err = err
+		}
+		return out
+	}
+	t0 := time.Now()
+	defer func() {
+		p.maybeLogSlow("write", time.Since(t0), "op", "mutate_batch", "count", len(items))
+	}()
 	if p.layout.DataPartitions <= 1 {
 		return p.data[DataPartitionID(0)].MutateBatch(ctx, items)
 	}
@@ -296,6 +315,15 @@ func (p *PartitionedService) SearchContext(ctx context.Context, q Search) ([]Hit
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("%w: %w", ErrPartitionUnavailable, err)
 	}
+	if q.EFSearch == 0 && p.runtime != nil {
+		if defEF := p.runtime.DefaultEFSearch(); defEF > 0 {
+			q.EFSearch = defEF
+		}
+	}
+	t0 := time.Now()
+	defer func() {
+		p.maybeLogSlow("query", time.Since(t0), "k", q.K, "ef_search", q.EFSearch, "exact", q.Exact)
+	}()
 	if e := validateQuery(q, p.dimension); e != nil {
 		return nil, e
 	}

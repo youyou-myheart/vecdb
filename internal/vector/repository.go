@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"example.com/vector-storage/internal/blobstate"
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	tikverr "github.com/tikv/client-go/v2/error"
 	"github.com/tikv/client-go/v2/txnkv"
@@ -59,6 +60,7 @@ type Repository struct {
 	// partitionDomains isolates each data/index partition into its own blobstate
 	// domain and stores partition request receipts under the partition prefix.
 	partitionDomains bool
+	blobStats        func() []blobstate.DomainStats
 }
 
 // Close closes the storage client owned by this root repository.

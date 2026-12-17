@@ -87,6 +87,7 @@ func OpenFStore(o FStoreOptions, namespace string, dimension int) (*Repository, 
 		transactionalFencing: true,
 		partitionDomains:     o.PartitionDomains,
 		localMutations:       writes,
+		blobStats:            b.journal.Stats,
 	}
 	r.beginTxn = func() (transactionAPI, error) {
 		// Physical time is ONLY a takeover/GC scheduling hint on this backend.

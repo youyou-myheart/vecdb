@@ -102,9 +102,15 @@ type engine struct {
 	// One background checkpoint per domain. The immutable COW tree is read by
 	// its worker, while online writes modify the new tree. Deletes cannot revive
 	// an older value: the clone owns its old version; subsequent logs carry DEL.
-	checkpointing  bool
-	sinceSnapshot  uint64
-	nextCheckpoint time.Time
+	checkpointing    bool
+	sinceSnapshot    uint64
+	nextCheckpoint   time.Time
+	appends          atomic.Uint64
+	appendErrors     atomic.Uint64
+	appendBytes      atomic.Uint64
+	appendDurationNS atomic.Uint64
+	rotations        atomic.Uint64
+	checkpoints      atomic.Uint64
 }
 
 func (e *engine) apply(f frame) error {
@@ -248,10 +254,15 @@ func (n *Node) append(ctx context.Context, e *engine, f frame) error {
 	if err != nil {
 		return err
 	}
+	t0 := time.Now()
 	if err = e.writer.Append(ctx, b); err != nil {
+		e.appendErrors.Add(1)
 		e.poisoned.Store(true)
 		return err
 	}
+	e.appends.Add(1)
+	e.appendBytes.Add(uint64(len(b)))
+	e.appendDurationNS.Add(uint64(time.Since(t0).Nanoseconds()))
 	e.bytes += uint64(len(b))
 	e.sinceSnapshot += uint64(len(b))
 	return nil
@@ -279,6 +290,7 @@ func (n *Node) rotate(ctx context.Context, e *engine) error {
 	e.writer = w
 	e.live[w.ID()] = true
 	e.bytes = uint64(len(b))
+	e.rotations.Add(1)
 	ok = true
 	return nil
 }

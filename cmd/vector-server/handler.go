@@ -42,12 +42,19 @@ func decode(w http.ResponseWriter, r *http.Request, v any) error {
 	return nil
 }
 func newHandler(repo recordAPI, service searchAPI, dim int, token, namespace string) http.Handler {
+	return newHandlerWithAdmin(repo, service, dim, token, namespace, nil)
+}
+
+func newHandlerWithAdmin(repo recordAPI, service searchAPI, dim int, token, namespace string, admin *adminControlConfig) http.Handler {
 	mux := http.NewServeMux()
 	registerMigrationHandlers(mux, service)
 	registerSubscriptionHandler(mux, service)
 	registerConsumerHandler(mux, service)
 	registerMetricsHandler(mux, service)
 	registerFollowerSearch(mux, service, dim)
+	if admin != nil {
+		registerAdminHandlers(mux, service, *admin)
+	}
 	mux.HandleFunc("/v1/drain", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "POST" {
 			w.WriteHeader(405)

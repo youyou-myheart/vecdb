@@ -109,6 +109,8 @@ func rpcError(err error) error {
 		return status.Error(codes.ResourceExhausted, err.Error())
 	case errors.Is(err, vector.ErrFollowerQueueFull):
 		return status.Error(codes.ResourceExhausted, err.Error())
+	case errors.Is(err, vector.ErrReadOnly):
+		return status.Error(codes.FailedPrecondition, err.Error())
 	case errors.Is(err, vector.ErrFollowerReadUnsupported):
 		return status.Error(codes.FailedPrecondition, err.Error())
 	default:

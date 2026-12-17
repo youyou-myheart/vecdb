@@ -199,6 +199,7 @@ func (n *Node) checkpoint(ctx context.Context, e *engine) error {
 	}
 	// Cleanup happens after releasing e.mu; the durable root owns both IDs.
 	published = true
+	e.checkpoints.Add(1)
 	if err = e.writer.Close(ctx); err != nil {
 		e.poisoned.Store(true)
 		return err
