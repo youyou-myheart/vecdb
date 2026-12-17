@@ -64,6 +64,13 @@ func indexPolicyFromEnv() (vector.IndexPolicy, error) {
 			return policy, fmt.Errorf("HNSW_QUANTIZATION must be one of f64, f32, sq8")
 		}
 	}
+	if raw := os.Getenv("HNSW_GROWING_FLAT"); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return policy, fmt.Errorf("HNSW_GROWING_FLAT must be a boolean")
+		}
+		policy.GrowingFlat = enabled
+	}
 	policy.Recall = &recall
 	return policy, nil
 }

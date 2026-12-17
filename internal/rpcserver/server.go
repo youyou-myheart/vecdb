@@ -202,6 +202,8 @@ func (s *Server) PutBatch(ctx context.Context, r *pb.PutBatchRequest) (*pb.PutBa
 		if err != nil {
 			return nil, rpcError(err)
 		}
+		validIdx := make([]int, 0, len(r.Items))
+		batch := make([]vector.BatchMutationItem, 0, len(r.Items))
 		for i, item := range r.Items {
 			if item == nil || !validID(item.Id) || item.RequestId == "" || len(item.RequestId) > 256 {
 				resp.Results[i] = &pb.PutBatchItemResult{Error: "valid id and request_id required", Code: uint32(codes.InvalidArgument)}
@@ -211,17 +213,27 @@ func (s *Server) PutBatch(ctx context.Context, r *pb.PutBatchRequest) (*pb.PutBa
 				resp.Results[i] = &pb.PutBatchItemResult{Error: e.Error(), Code: uint32(codes.InvalidArgument)}
 				continue
 			}
-			rec, e := s.collections.Mutate(ctx, tc.tenantID, tc.collection, item.Id, vector.Mutation{
-				RequestID:        item.RequestId,
-				Vector:           item.Vector,
-				Payload:          item.Payload,
-				ExpectedRevision: item.ExpectedRevision,
-			}, false)
-			if e != nil {
-				st := status.Convert(rpcError(e))
-				resp.Results[i] = &pb.PutBatchItemResult{Error: st.Message(), Code: uint32(st.Code())}
-			} else {
-				resp.Results[i] = &pb.PutBatchItemResult{Durable: true, Token: &pb.Token{Id: rec.ID, Revision: rec.Revision}}
+			validIdx = append(validIdx, i)
+			batch = append(batch, vector.BatchMutationItem{
+				ID: item.Id,
+				Mutation: vector.Mutation{
+					RequestID:        item.RequestId,
+					Vector:           item.Vector,
+					Payload:          item.Payload,
+					ExpectedRevision: item.ExpectedRevision,
+				},
+			})
+		}
+		if len(batch) > 0 {
+			results := s.collections.MutateBatch(ctx, tc.tenantID, tc.collection, batch)
+			for j, idx := range validIdx {
+				res := results[j]
+				if res.Err != nil {
+					st := status.Convert(rpcError(res.Err))
+					resp.Results[idx] = &pb.PutBatchItemResult{Error: st.Message(), Code: uint32(st.Code())}
+				} else {
+					resp.Results[idx] = &pb.PutBatchItemResult{Durable: true, Token: &pb.Token{Id: res.Record.ID, Revision: res.Record.Revision}}
+				}
 			}
 		}
 		return resp, nil

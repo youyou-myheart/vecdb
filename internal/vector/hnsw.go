@@ -71,6 +71,12 @@ type HNSWIndex struct {
 	epoch                uint64
 	lastReplacementEpoch uint64 // Protected by mu; data updates only advance epoch.
 	live                 int
+	growingFlat          bool
+	sealBatchSize        int
+	growing              map[string]growingEntry
+	sealCh               chan struct{}
+	sealStop             chan struct{}
+	sealWG               sync.WaitGroup
 }
 
 func NewHNSWIndex(d int, c IndexConfig) (*HNSWIndex, error) {
@@ -171,6 +177,9 @@ func (i *HNSWIndex) rebuildAuxIndexesLocked() error {
 }
 
 func (i *HNSWIndex) recordVectorLocked(id string) ([]float64, error) {
+	if g, ok := i.growing[id]; ok && len(g.record.Vector) > 0 {
+		return g.record.Vector, nil
+	}
 	r := i.records[id]
 	if len(r.Vector) > 0 {
 		return r.Vector, nil
@@ -216,6 +225,9 @@ func (i *HNSWIndex) snapshotRecordsLocked() ([]Record, error) {
 }
 
 func (i *HNSWIndex) scoreLocked(qVec []float64, qF32 []float32, r Record, label uint64) float64 {
+	if g, ok := i.growing[r.ID]; ok {
+		return f32Distance(i.config.Metric, qF32, g.vec32)
+	}
 	switch i.config.Quantization {
 	case QuantSQ8:
 		if qv, ok := i.sq8[r.ID]; ok {
@@ -240,6 +252,9 @@ func (i *HNSWIndex) Apply(batch []Record) error {
 	}
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if i.growingFlat {
+		return i.applyGrowingLocked(batch)
+	}
 	return i.applyLocked(batch, true)
 }
 func (i *HNSWIndex) applyLocked(batch []Record, reuseLabels bool) error {
@@ -402,6 +417,9 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 					meta := i.nodes[idsBuf[idx]]
 					best.offer(candidate{meta.ID, meta.Revision, float64(distsBuf[idx])}, q.K)
 				}
+				if len(i.growing) > 0 {
+					stats.DistanceComputations += i.searchGrowingLocked(query, allowed, q.K, &best)
+				}
 				return materialize(best, i.records)
 			}
 		}
@@ -428,6 +446,13 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 		stats.Plan = "exact"
 		return exact(), stats, nil
 	}
+	sealedLive := i.live - len(i.growing)
+	if sealedLive <= 0 || len(i.nodes) == 0 {
+		stats.Plan = "growing-flat"
+		best := make(topK, 0, q.K)
+		stats.DistanceComputations += i.searchGrowingLocked(query, allowed, q.K, &best)
+		return materialize(best, i.records), stats, nil
+	}
 	stats.Plan = "hnsw"
 	ef := i.config.EFSearch
 	if q.EFSearch != 0 {
@@ -443,7 +468,7 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 			}
 		}
 		allowBits = filterBits
-	} else if len(i.nodes) > i.live {
+	} else if len(i.nodes) > sealedLive {
 		allowBits = i.liveBits
 	}
 	searchEF := ef
@@ -505,6 +530,9 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 			best.offer(candidate{r.ID, r.Revision, dist}, q.K)
 		}
 		releaseScratch()
+		if len(i.growing) > 0 {
+			stats.DistanceComputations += i.searchGrowingLocked(query, allowed, q.K, &best)
+		}
 		if len(best) >= need {
 			return materialize(best, i.records), stats, nil
 		}
@@ -527,15 +555,29 @@ func (i *HNSWIndex) NeedsRebuild() bool {
 }
 
 type IndexStats struct {
-	Live       int `json:"live"`
-	GraphNodes int `json:"graph_nodes"`
-	StaleNodes int `json:"stale_nodes"`
+	Live           int `json:"live"`
+	GraphNodes     int `json:"graph_nodes"`
+	StaleNodes     int `json:"stale_nodes"`
+	GrowingRecords int `json:"growing_records"`
 }
 
 func (i *HNSWIndex) Stats() IndexStats {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return IndexStats{i.live, len(i.nodes), len(i.nodes) - i.live}
+	sealedLive := i.live - len(i.growing)
+	if sealedLive < 0 {
+		sealedLive = 0
+	}
+	stale := len(i.nodes) - sealedLive
+	if stale < 0 {
+		stale = 0
+	}
+	return IndexStats{
+		Live:           i.live,
+		GraphNodes:     len(i.nodes),
+		StaleNodes:     stale,
+		GrowingRecords: len(i.growing),
+	}
 }
 
 // Build offline, chase coalesced updates, and briefly fence writes for the final tail.
@@ -679,6 +721,9 @@ func (i *HNSWIndex) replaceGraphLocked(fresh *HNSWIndex) {
 	i.records = fresh.records
 	i.next = fresh.next
 	i.live = fresh.live
+	if i.growing != nil {
+		clear(i.growing)
+	}
 	i.poison = fresh.poison
 	i.epoch++
 	i.lastReplacementEpoch = i.epoch

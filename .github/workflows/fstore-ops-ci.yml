@@ -1,0 +1,47 @@
+name: vecdb-ops-ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vecdb-ops-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go-and-scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.4'
+          cache: true
+      - name: Verify gofmt
+        run: |
+          unformatted=$(gofmt -l internal/ cmd/ sdk/ scripts/e2ebench/ scripts/fstore-catchupbench/)
+          if [ -n "$unformatted" ]; then
+            echo "Files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Go build & unit tests (race detector on core packages)
+        run: |
+          CGO_ENABLED=1 go test -race -count=1 ./internal/blobstate ./internal/rpcserver ./cmd/vector-server ./cmd/vectorctl ./sdk/go
+          CGO_ENABLED=1 go test -count=1 -run "TestBinaryRecordCodec|TestRuntimeController|TestAuditLogger|TestHNSWGrowingFlat|TestCollectionManagerGroupCommit|TestRepository|TestPartition|TestList" ./internal/vector
+          CGO_ENABLED=1 go build ./cmd/vector-server ./cmd/vectorctl ./scripts/e2ebench ./scripts/fstore-catchupbench
+      - name: Native C++ HNSW ThreadSanitizer check
+        run: bash scripts/native-check.sh
+      - name: Python ops & benchmark scripts syntax check
+        run: |
+          python3 -m py_compile \
+            scripts/fstore-onebox.py \
+            scripts/fstore-e2ebench.py \
+            scripts/fstore-perf-limits.py \
+            scripts/fstore-ops-verify.py \
+            scripts/fstore-chaos-verify.py

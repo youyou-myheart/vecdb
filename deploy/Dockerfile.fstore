@@ -1,0 +1,62 @@
+# syntax=docker/dockerfile:1.7
+# Multi-stage production image for vecdb with FStore/FHA support (-tags='fstore fha').
+# Build from the parent workspace containing both `vecdb/` and `FStore/`:
+#   docker build -f vecdb/deploy/Dockerfile.fstore -t vecdb-fstore:latest .
+FROM ubuntu:24.04 AS fstore-builder
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential cmake ninja-build pkg-config git ca-certificates curl \
+    libgflags-dev libprotobuf-dev protobuf-compiler libleveldb-dev \
+    libssl-dev zlib1g-dev libsnappy-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch 1.11.0 https://github.com/apache/brpc.git /src/brpc \
+    && cmake -S /src/brpc -B /build/brpc -G Ninja \
+       -DCMAKE_BUILD_TYPE=Release \
+       -DCMAKE_INSTALL_PREFIX=/opt/brpc \
+       -DWITH_GLOG=OFF -DBUILD_UNIT_TESTS=OFF -DBUILD_BRPC_TOOLS=OFF \
+    && cmake --build /build/brpc -j"$(nproc)" \
+    && cmake --install /build/brpc \
+    && rm -rf /src/brpc /build/brpc
+
+COPY FStore /src/FStore
+RUN cmake -S /src/FStore -B /build/FStore -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_PREFIX_PATH=/opt/brpc \
+    && cmake --build /build/FStore --target fstore_c -j"$(nproc)" \
+    && mkdir -p /opt/fstore/lib /opt/fstore/include \
+    && find /build/FStore -name 'libfstore_c.so*' -exec cp -P {} /opt/fstore/lib/ \; \
+    && cp -r /src/FStore/bindings/c/include/* /opt/fstore/include/
+
+FROM fstore-builder AS go-builder
+
+ARG GO_VERSION=1.24.4
+RUN ARCH="$(dpkg --print-architecture)" \
+    && curl -fsSL "https://go.dev/dl/go${GO_VERSION}.linux-${ARCH}.tar.gz" | tar -C /usr/local -xz
+ENV PATH="/usr/local/go/bin:${PATH}" \
+    CGO_ENABLED=1 \
+    CGO_CPPFLAGS="-I/opt/fstore/include" \
+    CGO_LDFLAGS="-L/opt/fstore/lib -Wl,-rpath,/opt/fstore/lib"
+
+COPY vecdb /src/vecdb
+WORKDIR /src/vecdb
+RUN printf 'go %s\n\nuse (\n\t/src/vecdb\n\t/src/FStore/bindings/go\n)\n' "${GO_VERSION}" > /tmp/go.work \
+    && GOWORK=/tmp/go.work go build -tags="fstore fha" -o /out/vector-server ./cmd/vector-server \
+    && GOWORK=/tmp/go.work go build -tags="fstore fha" -o /out/fstore-migrate ./cmd/fstore-migrate \
+    && go build -o /out/vectorctl ./cmd/vectorctl
+
+FROM ubuntu:24.04 AS runtime
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libgflags2.2 libleveldb1d libprotobuf32t64 libssl3t64 libsnappy1v5 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=fstore-builder /opt/brpc/lib /opt/brpc/lib
+COPY --from=fstore-builder /opt/fstore/lib /opt/fstore/lib
+COPY --from=go-builder /out/* /usr/local/bin/
+
+ENV LD_LIBRARY_PATH="/opt/fstore/lib:/opt/brpc/lib"
+EXPOSE 18090 18091 18092
+ENTRYPOINT ["vector-server"]

@@ -122,3 +122,14 @@ For a burst at durable write rate $W$ lasting $T$ seconds:
 $$t_{\text{catchup}} \approx T \cdot \frac{W - I}{I}$$
 
 (e.g., $5.12\text{ s} \times \frac{70.9 - 23.4}{23.4} \approx 10.39\text{ s}$, matching the measured `10.35 s – 10.40 s`).
+
+### 4.1 Growing Flat Buffer + Async HNSW Seal (`HNSW_GROWING_FLAT=true`)
+
+Enabling `HNSW_GROWING_FLAT=true` decouples WAL ingestion from synchronous C++ HNSW graph construction by absorbing incoming writes into an in-memory flat `f32` buffer merged with HNSW during search while sealing asynchronously in paced batches:
+
+| 5s Peak Burst (`PARTITIONS=8`, `HNSW_GROWING_FLAT=true`) | Written (5s) | Peak Write QPS | Errors | Last Record **ANN (`ef=64`) Visible** | **8/8 Partitions Caught Up** | Catch-Up Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| `PutBatch` x256 hot 4096 keys | 437,760 | **86,467 writes/s** | 0 | **`678 ms`** | **`742 ms`** | **5.1× – 5.3× faster** |
+| `PutBatch` x256 100% unique new IDs | 283,648 | **55,101 writes/s** | 0 | **`1.03 s`** | **`1.03 s`** | **10.0× faster** (`10.35 s → 1.03 s`) |
+| Single `Put` 512w 100% unique new IDs | 134,533 | **26,818 writes/s** | 0 | **`546 ms`** | **`546 ms`** | Near-zero backlog |
+

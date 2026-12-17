@@ -132,9 +132,25 @@ func (s *fstoreJournalStorage) Create(ctx context.Context, name string) (blobsta
 	return &fstoreJournalWriter{storage: s, writer: w}, nil
 }
 func (s *fstoreJournalStorage) Seal(ctx context.Context, id uint64) (io.ReadCloser, error) {
-	v, err := retryJournalMeta(ctx, func() (fstore.Result, error) { return s.client.FinalizeBlob(ctx, id) })
-	if err != nil {
-		return nil, err
+	var v fstore.Result
+	var err error
+	delay := 25 * time.Millisecond
+	for attempt := 0; attempt < 40; attempt++ {
+		v, err = retryJournalMeta(ctx, func() (fstore.Result, error) { return s.client.FinalizeBlob(ctx, id) })
+		if err != nil {
+			return nil, err
+		}
+		if v.Finalized && !v.FreezePending {
+			break
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+		delay = min(delay*2, 250*time.Millisecond)
 	}
 	if !v.Finalized || v.FreezePending {
 		return nil, errors.New("journal Blob closing has not fenced every extent")

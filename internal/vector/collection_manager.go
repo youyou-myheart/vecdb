@@ -3,7 +3,6 @@ package vector
 import (
 	"context"
 	"errors"
-	"fmt"
 	"math"
 	"sort"
 	"sync"
@@ -19,6 +18,7 @@ type collectionRuntime struct {
 	estBytes   int64
 	liveCount  int64
 	bytesPerEl int64
+	writeGroup *collectionWriteGroup
 }
 
 func estimateBytesPerRecord(dim int, quant string) int64 {
@@ -83,6 +83,9 @@ func (m *CollectionManager) Close() error {
 	m.mu.Unlock()
 
 	for _, rt := range rts {
+		if rt.writeGroup != nil {
+			rt.writeGroup.close()
+		}
 		_ = rt.index.Close()
 	}
 	if m.ownsCache && m.cache != nil {
@@ -179,6 +182,9 @@ func (m *CollectionManager) DropCollection(ctx context.Context, tenantID, name s
 	delete(m.runtimes, col.CollectionID)
 	m.mu.Unlock()
 	if rt != nil {
+		if rt.writeGroup != nil {
+			rt.writeGroup.close()
+		}
 		_ = rt.index.Close()
 	}
 	return col, m.cleanupCollection(ctx, col)
@@ -212,6 +218,15 @@ func (m *CollectionManager) tenantUsage(tenantID string) (int64, int64) {
 	}
 	m.mu.RUnlock()
 	return vectors, memBytes
+}
+
+func (m *CollectionManager) ensureWriteGroup(rt *collectionRuntime) *collectionWriteGroup {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.writeGroup == nil {
+		rt.writeGroup = newCollectionWriteGroup(m, rt)
+	}
+	return rt.writeGroup
 }
 
 func (m *CollectionManager) Mutate(ctx context.Context, tenantID, collectionName, id string, mut Mutation, del bool) (Record, error) {
@@ -248,53 +263,113 @@ func (m *CollectionManager) Mutate(ctx context.Context, tenantID, collectionName
 		}
 	}
 
-	rt.mu.Lock()
-	digest := fmt.Sprintf("%s:%t:%v:%v", id, del, mut.Vector, mut.Payload)
-	if prev, ok := rt.receipts[mut.RequestID]; ok {
-		rt.mu.Unlock()
-		if prev.Digest != digest {
-			return Record{}, ErrConflict
-		}
-		return cloneRecord(prev.Record), nil
-	}
-	old := rt.records[id]
-	if mut.ExpectedRevision != nil && *mut.ExpectedRevision != old.Revision {
-		rt.mu.Unlock()
-		return Record{}, ErrConflict
-	}
-	rec := Record{
-		ID:       id,
-		Revision: old.Revision + 1,
-		Deleted:  del,
-		Payload:  clonePayload(mut.Payload),
-	}
-	if !del {
-		rec.Vector = append([]float64(nil), mut.Vector...)
-	}
-	nextLSN := rt.walLSN + 1
-	if m.repo != nil {
-		if err := m.persistMutationWAL(ctx, rt.meta, nextLSN, rec, mut.RequestID, digest); err != nil {
-			rt.mu.Unlock()
-			return Record{}, err
-		}
-	}
-	if err := rt.index.Apply([]Record{rec}); err != nil {
-		rt.mu.Unlock()
+	digest, _, err := fastMutationDigest(id, mut, del)
+	if err != nil {
 		return Record{}, err
 	}
-	rt.walLSN = nextLSN
-	wasLive := old.Revision > 0 && !old.Deleted
-	if wasLive && del {
-		rt.liveCount--
-		rt.estBytes -= rt.bytesPerEl
-	} else if !wasLive && !del {
-		rt.liveCount++
-		rt.estBytes += rt.bytesPerEl
+	req := &collectionMutReq{
+		ctx:      ctx,
+		id:       id,
+		mut:      mut,
+		deleted:  del,
+		digest:   digest,
+		resultCh: make(chan mutationResult, 1),
 	}
-	rt.records[id] = cloneRecord(rec)
-	rt.receipts[mut.RequestID] = receipt{Digest: digest, Record: cloneRecord(rec)}
-	rt.mu.Unlock()
-	return rec, nil
+	wg := m.ensureWriteGroup(rt)
+	wg.submit(ctx, []*collectionMutReq{req})
+	select {
+	case res := <-req.resultCh:
+		return res.record, res.err
+	case <-ctx.Done():
+		return Record{}, ctx.Err()
+	}
+}
+
+// MutateBatch executes a batch of mutations for a single tenant collection through
+// the collection's GroupCommit write group in a single durable WAL transaction.
+func (m *CollectionManager) MutateBatch(ctx context.Context, tenantID, collectionName string, items []BatchMutationItem) []BatchMutationResult {
+	out := make([]BatchMutationResult, len(items))
+	if len(items) == 0 {
+		return out
+	}
+	if err := ctx.Err(); err != nil {
+		for i := range out {
+			out[i].Err = err
+		}
+		return out
+	}
+	rt, err := m.runtimeFor(tenantID, collectionName)
+	if err != nil {
+		for i := range out {
+			out[i].Err = err
+		}
+		return out
+	}
+	if err := m.limiter.AllowWrite(tenantID); err != nil {
+		for i := range out {
+			out[i].Err = err
+		}
+		return out
+	}
+	curVecs, curBytes := m.tenantUsage(tenantID)
+	type pendingItem struct {
+		idx int
+		req *collectionMutReq
+	}
+	pending := make([]pendingItem, 0, len(items))
+	var newCount int64
+	for i, it := range items {
+		if it.ID == "" || it.Mutation.RequestID == "" {
+			out[i].Err = errors.New("id and request_id are required")
+			continue
+		}
+		if !it.Deleted {
+			if err := ValidateVector(it.Mutation.Vector, rt.meta.Dimension); err != nil {
+				out[i].Err = err
+				continue
+			}
+			newCount++
+			if err := m.limiter.CheckStorageQuota(tenantID, curVecs, curBytes, newCount, newCount*rt.bytesPerEl, false); err != nil {
+				out[i].Err = err
+				newCount--
+				continue
+			}
+		}
+		digest, _, err := fastMutationDigest(it.ID, it.Mutation, it.Deleted)
+		if err != nil {
+			out[i].Err = err
+			continue
+		}
+		pending = append(pending, pendingItem{
+			idx: i,
+			req: &collectionMutReq{
+				ctx:      ctx,
+				id:       it.ID,
+				mut:      it.Mutation,
+				deleted:  it.Deleted,
+				digest:   digest,
+				resultCh: make(chan mutationResult, 1),
+			},
+		})
+	}
+	if len(pending) == 0 {
+		return out
+	}
+	reqs := make([]*collectionMutReq, len(pending))
+	for i, p := range pending {
+		reqs[i] = p.req
+	}
+	wg := m.ensureWriteGroup(rt)
+	wg.submit(ctx, reqs)
+	for _, p := range pending {
+		select {
+		case res := <-p.req.resultCh:
+			out[p.idx] = BatchMutationResult{Record: res.record, Err: res.err}
+		case <-ctx.Done():
+			out[p.idx].Err = ctx.Err()
+		}
+	}
+	return out
 }
 
 func (m *CollectionManager) Dimension(tenantID, collectionName string) (int, error) {

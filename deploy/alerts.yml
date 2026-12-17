@@ -1,0 +1,75 @@
+groups:
+  - name: vecdb_and_fstore_alerts
+    rules:
+      - alert: VecDBHighWALLag
+        expr: vecdb_partition_wal_lag > 50000
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "vecdb partition {{ $labels.partition }} WAL lag exceeds 50k"
+          description: "HNSW cursor is behind WAL head by {{ $value }} records."
+
+      - alert: VecDBReadOnlyModeActive
+        expr: vecdb_runtime_read_only == 1
+        for: 1m
+        labels:
+          severity: info
+        annotations:
+          summary: "vecdb is in read-only maintenance mode"
+
+      - alert: VecDBBlobStateAppendErrors
+        expr: increase(vecdb_blobstate_append_errors_total[5m]) > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "vecdb blobstate append errors detected on {{ $labels.domain }}"
+
+      - alert: FStoreMasterNotWritable
+        expr: fstore_fmaster_writable == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "FStore FMaster is not writable / lost FHA leadership"
+
+      - alert: FStoreServerOffline
+        expr: fstore_fmaster_servers_online < fstore_fmaster_servers_total
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "One or more FStore FServers are offline ({{ $value }}/{{ $labels.instance }})"
+
+      - alert: FStoreDiskError
+        expr: fstore_fmaster_disks_error > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "FStore reports {{ $value }} unhealthy disk(s)"
+
+      - alert: FStoreLowAvailableCapacity
+        expr: (fstore_fmaster_capacity_available_bytes / clamp_min(fstore_fmaster_capacity_total_bytes, 1)) < 0.15
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "FStore cluster available disk capacity below 15%"
+
+      - alert: FStoreShardLeaderMissing
+        expr: fstore_fmaster_shards_with_leader < fstore_fmaster_shards_total
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "FStore metadata shard missing leader"
+
+      - alert: FStoreFServerWriteRejected
+        expr: increase(fstore_fserver_disk_rejections_total[5m]) > 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "FStore FServer rejecting writes due to disk capacity guard"

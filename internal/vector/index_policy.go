@@ -9,6 +9,7 @@ type IndexPolicy struct {
 	Recall         *RecallPolicy
 	Metric         string
 	Quantization   string
+	GrowingFlat    bool
 }
 
 func (p IndexPolicy) Validate() error {
@@ -65,4 +66,7 @@ func (p IndexPolicy) exactThreshold(dimension int) int {
 func (s *Service) setIndexPolicy(p IndexPolicy) {
 	s.policy = p
 	s.Index.exactThreshold = p.exactThreshold(s.Index.dimension)
+	if p.GrowingFlat {
+		s.Index.EnableGrowingFlat(64)
+	}
 }

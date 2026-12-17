@@ -23,6 +23,7 @@ type PartitionStatus struct {
 	LiveRecords    int              `json:"live_records"`
 	GraphNodes     int              `json:"graph_nodes"`
 	StaleNodes     int              `json:"stale_nodes"`
+	GrowingRecords int              `json:"growing_records"`
 	NeedsRebuild   bool             `json:"needs_rebuild"`
 	Dimension      int              `json:"dimension"`
 }
@@ -196,6 +197,7 @@ func (p *PartitionedService) PartitionStatuses(ctx context.Context) ([]Partition
 					st.LiveRecords = is.Live
 					st.GraphNodes = is.GraphNodes
 					st.StaleNodes = is.StaleNodes
+					st.GrowingRecords = is.GrowingRecords
 					st.NeedsRebuild = svc.Index.NeedsRebuild()
 				}
 			}
@@ -288,6 +290,10 @@ func (p *PartitionedService) renderStandaloneMetrics(ctx context.Context, includ
 		b.WriteString("# TYPE vecdb_partition_stale_nodes gauge\n")
 		for _, pt := range parts {
 			fmt.Fprintf(&b, "vecdb_partition_stale_nodes{partition=%q,index=%q} %d\n", fmt.Sprintf("%d", pt.DataPartition), pt.IndexPartition, pt.StaleNodes)
+		}
+		b.WriteString("# TYPE vecdb_partition_growing_records gauge\n")
+		for _, pt := range parts {
+			fmt.Fprintf(&b, "vecdb_partition_growing_records{partition=%q,index=%q} %d\n", fmt.Sprintf("%d", pt.DataPartition), pt.IndexPartition, pt.GrowingRecords)
 		}
 	}
 

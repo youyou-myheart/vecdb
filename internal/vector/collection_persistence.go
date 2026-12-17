@@ -406,7 +406,17 @@ func (m *CollectionManager) loadPersistedRouting(ctx context.Context, col Collec
 }
 
 func (m *CollectionManager) persistMutationWAL(ctx context.Context, col Collection, lsn uint64, rec Record, requestID, digest string) error {
-	if m.repo == nil {
+	return m.persistMutationWALBatch(ctx, col, []collectionWALEntry{{
+		LSN:       lsn,
+		Record:    rec,
+		RequestID: requestID,
+		Digest:    digest,
+		CreatedMS: time.Now().UnixMilli(),
+	}})
+}
+
+func (m *CollectionManager) persistMutationWALBatch(ctx context.Context, col Collection, entries []collectionWALEntry) error {
+	if m.repo == nil || len(entries) == 0 {
 		return nil
 	}
 	tx, err := m.repo.begin()
@@ -427,28 +437,23 @@ func (m *CollectionManager) persistMutationWAL(ctx context.Context, col Collecti
 	} else if !tikverr.IsErrNotFound(err) {
 		return err
 	}
-	if head+1 != lsn {
+	if head+1 != entries[0].LSN {
 		return ErrConflict
 	}
-	now := time.Now().UnixMilli()
-	entry := collectionWALEntry{
-		LSN:       lsn,
-		Record:    rec,
-		RequestID: requestID,
-		Digest:    digest,
-		CreatedMS: now,
+	lastLSN := entries[len(entries)-1].LSN
+	for _, entry := range entries {
+		if err := putJSON(tx, m.colWALKey(col, entry.LSN), entry); err != nil {
+			return err
+		}
+		if err := putJSON(tx, m.colReceiptKey(col, entry.RequestID), receipt{
+			Digest:    entry.Digest,
+			Record:    entry.Record,
+			CreatedMS: entry.CreatedMS,
+		}); err != nil {
+			return err
+		}
 	}
-	if err := putJSON(tx, m.colWALKey(col, lsn), entry); err != nil {
-		return err
-	}
-	if err := putJSON(tx, m.colWALHeadKey(col), lsn); err != nil {
-		return err
-	}
-	if err := putJSON(tx, m.colReceiptKey(col, requestID), receipt{
-		Digest:    digest,
-		Record:    rec,
-		CreatedMS: now,
-	}); err != nil {
+	if err := putJSON(tx, m.colWALHeadKey(col), lastLSN); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -543,6 +548,22 @@ func (m *CollectionManager) Checkpoint(ctx context.Context, tenantID, collection
 // Collection runtime (from its latest DynamicIndexCheckpoint + WAL suffix,
 // zero-copy mmap-mounting all immutable .vseg segments) after a restart.
 func (m *CollectionManager) Load(ctx context.Context) error {
+	for attempt := 0; ; attempt++ {
+		err := m.loadOnce(ctx)
+		if !tikverr.IsErrWriteConflict(err) || attempt >= 16 {
+			return err
+		}
+		timer := time.NewTimer(time.Duration(min(attempt+1, 10)*10) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (m *CollectionManager) loadOnce(ctx context.Context) error {
 	if m.repo == nil {
 		return nil
 	}

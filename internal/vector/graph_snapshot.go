@@ -28,6 +28,9 @@ type IndexSnapshot struct {
 }
 
 func (i *HNSWIndex) ExportState() (IndexSnapshot, error) {
+	if err := i.FlushGrowing(); err != nil {
+		return IndexSnapshot{}, err
+	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	if i.poison != nil {
