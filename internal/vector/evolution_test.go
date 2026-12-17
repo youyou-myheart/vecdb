@@ -102,10 +102,10 @@ func TestStep1RouteCoolingAndVisibilityFastExit(t *testing.T) {
 		},
 	}
 	c := &ClusterService{
-		root:       root,
-		client:     newInternalHTTPClient(),
-		replicas:   2,
-		unhealthy:  map[string]time.Time{},
+		root:      root,
+		client:    newInternalHTTPClient(),
+		replicas:  2,
+		unhealthy: map[string]time.Time{},
 		searchRoutes: searchRouteCache{
 			state:    status,
 			deadline: time.Now().Add(time.Minute),

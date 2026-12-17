@@ -34,10 +34,14 @@ func (b *stubLegacyBackend) Sync(context.Context) error { return nil }
 func (b *stubLegacyBackend) SearchContext(_ context.Context, q vector.Search) ([]vector.Hit, error) {
 	return b.idx.Search(q)
 }
-func (b *stubLegacyBackend) Layout() vector.PartitionLayout                 { return vector.PartitionLayout{DataPartitions: 1} }
-func (b *stubLegacyBackend) Checkpoint(context.Context) (vector.Manifest, error) { return vector.Manifest{}, nil }
-func (b *stubLegacyBackend) Rebuild(context.Context) error                  { return nil }
-func (b *stubLegacyBackend) PruneState(context.Context) (any, error)        { return map[string]any{}, nil }
+func (b *stubLegacyBackend) Layout() vector.PartitionLayout {
+	return vector.PartitionLayout{DataPartitions: 1}
+}
+func (b *stubLegacyBackend) Checkpoint(context.Context) (vector.Manifest, error) {
+	return vector.Manifest{}, nil
+}
+func (b *stubLegacyBackend) Rebuild(context.Context) error           { return nil }
+func (b *stubLegacyBackend) PruneState(context.Context) (any, error) { return map[string]any{}, nil }
 
 func TestGRPCAndGoSDKMultiTenantRBACAndIsolation(t *testing.T) {
 	ctx := context.Background()

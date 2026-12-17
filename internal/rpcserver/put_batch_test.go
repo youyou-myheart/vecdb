@@ -47,10 +47,10 @@ func TestPutBatchRPC(t *testing.T) {
 	resp, err := c.PutBatch(ctx, &pb.PutBatchRequest{
 		Items: []*pb.PutRequest{
 			{Id: "v1", RequestId: "r1", Vector: []float64{1, 2}, Payload: map[string]string{"k": "a"}},
-			{Id: "", RequestId: "r2", Vector: []float64{1, 2}},                             // invalid id
-			{Id: "v3", RequestId: "r3", Vector: []float64{1, 2, 3}},                        // wrong dim
+			{Id: "", RequestId: "r2", Vector: []float64{1, 2}},                              // invalid id
+			{Id: "v3", RequestId: "r3", Vector: []float64{1, 2, 3}},                         // wrong dim
 			{Id: "v4", RequestId: "r4", Vector: []float64{4, 5}, ExpectedRevision: &badRev}, // conflict
-			{Id: "v5", RequestId: "r5", Vector: []float64{6, 7}},                           // valid
+			{Id: "v5", RequestId: "r5", Vector: []float64{6, 7}},                            // valid
 		},
 	})
 	if err != nil {

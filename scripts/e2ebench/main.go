@@ -33,21 +33,21 @@ import (
 )
 
 type benchConfig struct {
-	mode       string
-	qps        int
-	duration   time.Duration
-	records    int
-	dim        int
-	ef         int
-	workers    int
-	clients    int
-	tenants    int
-	quant      string
-	asJSON     bool
-	grpcAddr       string
-	httpAddr       string
-	token          string
-	verifyOnly     bool
+	mode              string
+	qps               int
+	duration          time.Duration
+	records           int
+	dim               int
+	ef                int
+	workers           int
+	clients           int
+	tenants           int
+	quant             string
+	asJSON            bool
+	grpcAddr          string
+	httpAddr          string
+	token             string
+	verifyOnly        bool
 	writeWorkers      int
 	writeBatchWorkers int
 	writeBatchSize    int

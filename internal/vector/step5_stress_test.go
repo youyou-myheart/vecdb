@@ -169,10 +169,10 @@ func (f *failPutBlobs) Put(ctx context.Context, bucket, key string, data []byte)
 }
 
 // TestStep5MergeConcurrentDualDispatchAndAbortRollback tests:
-// 1. Merge failure during BACKFILL (injected object upload error) triggers automatic
-//    AbortTask rollback restoring both source shards to ShardActive with zero data loss.
-// 2. Live Merge under concurrent readers + writers (including cross-shard updates & deletes)
-//    passes -race with zero duplicates and 100% exact parity against ExactIndex.
+//  1. Merge failure during BACKFILL (injected object upload error) triggers automatic
+//     AbortTask rollback restoring both source shards to ShardActive with zero data loss.
+//  2. Live Merge under concurrent readers + writers (including cross-shard updates & deletes)
+//     passes -race with zero duplicates and 100% exact parity against ExactIndex.
 func TestStep5MergeConcurrentDualDispatchAndAbortRollback(t *testing.T) {
 	ctx := context.Background()
 	rng := rand.New(rand.NewSource(5502))

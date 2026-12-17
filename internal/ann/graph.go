@@ -39,6 +39,7 @@ func nativeError(p *C.char) error {
 	defer C.free(unsafe.Pointer(p))
 	return errors.New(C.GoString(p))
 }
+
 const (
 	MetricL2     = "l2"
 	MetricIP     = "ip"

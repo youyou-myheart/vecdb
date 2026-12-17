@@ -305,13 +305,13 @@ func TestP1BitsetInvertedFilterAndVectorF32Parity(t *testing.T) {
 			}
 
 			filters := []map[string]string{
-				nil,                                  // unfiltered
-				{"sparse": "s3"},                     // single sparse posting (<=64)
-				{"dense": "d1"},                      // single dense bitset (>64)
-				{"dense": "d0", "dense2": "b1"},      // dense AND dense bitset intersection
-				{"dense": "d1", "sparse": "s5"},      // dense AND sparse stack intersection
-				{"sparse": "s2", "dense2": "b2"},     // sparse AND dense
-				{"sparse": "nonexistent"},            // empty match
+				nil,                              // unfiltered
+				{"sparse": "s3"},                 // single sparse posting (<=64)
+				{"dense": "d1"},                  // single dense bitset (>64)
+				{"dense": "d0", "dense2": "b1"},  // dense AND dense bitset intersection
+				{"dense": "d1", "sparse": "s5"},  // dense AND sparse stack intersection
+				{"sparse": "s2", "dense2": "b2"}, // sparse AND dense
+				{"sparse": "nonexistent"},        // empty match
 			}
 
 			for _, f := range filters {
