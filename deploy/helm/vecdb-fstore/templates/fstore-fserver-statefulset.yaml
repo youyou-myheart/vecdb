@@ -1,0 +1,97 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fserver
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fserver
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: fserver
+  ports:
+    - name: rpc
+      port: {{ .Values.fstore.fserver.rpcPort }}
+      targetPort: rpc
+    - name: admin
+      port: {{ .Values.fstore.fserver.adminPort }}
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fserver
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fserver
+spec:
+  serviceName: {{ include "vecdb-fstore.fullname" . }}-fserver
+  replicas: {{ .Values.fstore.fserver.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: fserver
+  template:
+    metadata:
+      labels:
+        {{- include "vecdb-fstore.labels" . | nindent 8 }}
+        app.kubernetes.io/component: fserver
+    spec:
+      containers:
+        - name: fserver
+          image: "{{ .Values.fstore.image.repository }}:{{ .Values.fstore.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - >
+              ORDINAL="${HOSTNAME##*-}";
+              NODE_ID="fserver-$((ORDINAL + 1))";
+              exec /usr/local/bin/chunk_server
+              --node-id="$NODE_ID"
+              --listen=0.0.0.0:{{ .Values.fstore.fserver.rpcPort }}
+              --admin-listen=0.0.0.0:{{ .Values.fstore.fserver.adminPort }}
+              --admin-token="$FSTORE_ADMIN_TOKEN"
+              --master="{{ include "vecdb-fstore.fullname" . }}-fmaster:{{ .Values.fstore.fmaster.rpcPort }}"
+              --data-dir=/var/lib/fserver
+          env:
+            - name: FSTORE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vecdb-fstore.secretName" . }}
+                  key: fstore-admin-token
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.fstore.fserver.rpcPort }}
+            - name: admin
+              containerPort: {{ .Values.fstore.fserver.adminPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/fserver
+          resources:
+            {{- toYaml .Values.fstore.fserver.resources | nindent 12 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.fstore.storageClassName }}
+        storageClassName: {{ .Values.fstore.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.fstore.fserver.storageSize }}

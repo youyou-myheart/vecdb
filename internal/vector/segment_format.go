@@ -84,6 +84,8 @@ func encodeQuantCode(q string) (uint32, error) {
 		return 1, nil
 	case QuantSQ8:
 		return 2, nil
+	case QuantBQ:
+		return 3, nil
 	default:
 		return 0, fmt.Errorf("unsupported segment quantization: %q", q)
 	}
@@ -97,6 +99,8 @@ func decodeQuantCode(c uint32) (string, error) {
 		return QuantF32, nil
 	case 2:
 		return QuantSQ8, nil
+	case 3:
+		return QuantBQ, nil
 	default:
 		return "", fmt.Errorf("unknown segment quantization code: %d", c)
 	}
@@ -259,6 +263,9 @@ func BuildSealedSegmentBytes(segID uint64, dim int, cfg IndexConfig, records []R
 			binary.LittleEndian.PutUint32(u32[:], math.Float32bits(qv.scale))
 			vecBuf.Write(u32[:])
 			vecBuf.Write(qv.codes)
+		case QuantBQ:
+			bv := quantizeBQFloat32(v32)
+			vecBuf.Write(encodeBQBytes(bv))
 		case QuantF32:
 			// Stored once in C++ mmap graph; zero duplication in vector section.
 		}

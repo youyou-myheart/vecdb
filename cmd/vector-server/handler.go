@@ -389,6 +389,12 @@ func newHandlerWithAdmin(repo recordAPI, service searchAPI, dim int, token, name
 	})
 	expectedAuth := []byte("Bearer " + token)
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Serve the static Ops Console HTML shell directly so browsers can open
+		// /ui and authenticate interactively; all /v1/admin/* APIs still enforce Bearer auth.
+		if r.URL.Path == "/ui" || r.URL.Path == "/ui/" {
+			serveOpsConsole(w, r)
+			return
+		}
 		if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), expectedAuth) != 1 {
 			reply(w, 401, map[string]string{"error": "unauthorized"})
 			return

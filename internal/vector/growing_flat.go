@@ -132,6 +132,8 @@ func (i *HNSWIndex) sealBatchOnce(limit int) (int, error) {
 		i.setLiveLabelLocked(id, i.next)
 		if i.config.Quantization == QuantSQ8 {
 			i.sq8[id] = quantizeSQ8Float32(entry.vec32)
+		} else if i.config.Quantization == QuantBQ {
+			i.bq[id] = quantizeBQFloat32(entry.vec32)
 		}
 		i.records[id] = i.storeRecord(entry.record)
 		delete(i.growing, id)
@@ -174,6 +176,9 @@ func (i *HNSWIndex) applyGrowingLocked(batch []Record) error {
 		if i.sq8 != nil {
 			delete(i.sq8, id)
 		}
+		if i.bq != nil {
+			delete(i.bq, id)
+		}
 		if !r.Deleted {
 			v32 := graphFloat32Vector(i.config.Metric, r.Vector)
 			i.growing[id] = growingEntry{
@@ -184,6 +189,9 @@ func (i *HNSWIndex) applyGrowingLocked(batch []Record) error {
 			delete(i.growing, id)
 		}
 		i.postings.remove(old)
+		if i.bm25 != nil {
+			i.bm25.remove(id)
+		}
 		if old.Revision != 0 && !old.Deleted {
 			i.live--
 		}
@@ -191,6 +199,9 @@ func (i *HNSWIndex) applyGrowingLocked(batch []Record) error {
 			i.live++
 		}
 		i.postings.add(r)
+		if i.bm25 != nil {
+			i.bm25.add(r)
+		}
 		i.records[id] = i.storeRecord(r)
 		if i.rebuildDelta != nil {
 			i.rebuildDelta[id] = cloneRecord(r)

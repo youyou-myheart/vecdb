@@ -8,6 +8,7 @@ import (
 	"math/rand"
 	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -64,7 +65,9 @@ type HNSWIndex struct {
 	recordLabel          map[string]uint64
 	liveBits             []uint64
 	sq8                  map[string]quantizedVec
+	bq                   map[string]bqVec
 	postings             payloadIndex
+	bm25                 *bm25Index
 	dimension            int
 	config               IndexConfig
 	next                 uint64
@@ -94,13 +97,19 @@ func NewHNSWIndex(d int, c IndexConfig) (*HNSWIndex, error) {
 	if c.Quantization == QuantSQ8 {
 		sq = map[string]quantizedVec{}
 	}
+	var bq map[string]bqVec
+	if c.Quantization == QuantBQ {
+		bq = map[string]bqVec{}
+	}
 	return &HNSWIndex{
 		graph:          graph,
 		records:        map[string]Record{},
 		nodes:          map[uint64]nodeVersion{},
 		recordLabel:    map[string]uint64{},
 		sq8:            sq,
+		bq:             bq,
 		postings:       payloadIndex{},
+		bm25:           newBM25Index(),
 		dimension:      d,
 		config:         c,
 		exactThreshold: c.ExactThreshold,
@@ -153,13 +162,24 @@ func (i *HNSWIndex) rebuildAuxIndexesLocked() error {
 	} else {
 		i.sq8 = nil
 	}
+	if i.config.Quantization == QuantBQ {
+		i.bq = make(map[string]bqVec, i.live)
+	} else {
+		i.bq = nil
+	}
+	i.bm25 = newBM25Index()
+	for _, r := range i.records {
+		if !r.Deleted {
+			i.bm25.add(r)
+		}
+	}
 	for label, meta := range i.nodes {
 		r, ok := i.records[meta.ID]
 		if !ok || r.Deleted || r.Revision != meta.Revision {
 			continue
 		}
 		i.setLiveLabelLocked(r.ID, label)
-		if i.config.Quantization == QuantSQ8 {
+		if i.config.Quantization == QuantSQ8 || i.config.Quantization == QuantBQ {
 			var v32 []float32
 			if len(r.Vector) > 0 {
 				v32 = graphFloat32Vector(i.config.Metric, r.Vector)
@@ -170,7 +190,11 @@ func (i *HNSWIndex) rebuildAuxIndexesLocked() error {
 					return err
 				}
 			}
-			i.sq8[r.ID] = quantizeSQ8Float32(v32)
+			if i.config.Quantization == QuantSQ8 {
+				i.sq8[r.ID] = quantizeSQ8Float32(v32)
+			} else {
+				i.bq[r.ID] = quantizeBQFloat32(v32)
+			}
 		}
 	}
 	return nil
@@ -233,6 +257,10 @@ func (i *HNSWIndex) scoreLocked(qVec []float64, qF32 []float32, r Record, label 
 		if qv, ok := i.sq8[r.ID]; ok {
 			return sq8Distance(i.config.Metric, qF32, qv)
 		}
+	case QuantBQ:
+		if bv, ok := i.bq[r.ID]; ok {
+			return bqDistance(i.config.Metric, quantizeBQFloat32(qF32), bv)
+		}
 	case QuantF32:
 		if label == 0 {
 			label = i.recordLabel[r.ID]
@@ -244,6 +272,27 @@ func (i *HNSWIndex) scoreLocked(qVec []float64, qF32 []float32, r Record, label 
 		}
 	}
 	return metricDistance(i.config.Metric, qVec, r.Vector)
+}
+
+func (i *HNSWIndex) rerankBQLocked(qF32 []float32, cands topK, k int) topK {
+	if len(cands) == 0 {
+		return cands
+	}
+	reranked := make(topK, 0, min(len(cands), k))
+	for _, c := range cands {
+		if g, ok := i.growing[c.id]; ok {
+			reranked.offer(candidate{c.id, c.revision, f32Distance(i.config.Metric, qF32, g.vec32)}, k)
+			continue
+		}
+		if label, ok := i.recordLabel[c.id]; ok && label != 0 {
+			if v32, err := i.graph.Vector(label); err == nil {
+				reranked.offer(candidate{c.id, c.revision, f32Distance(i.config.Metric, qF32, v32)}, k)
+				continue
+			}
+		}
+		reranked.offer(c, k)
+	}
+	return reranked
 }
 
 func (i *HNSWIndex) Apply(batch []Record) error {
@@ -296,14 +345,22 @@ func (i *HNSWIndex) applyLocked(batch []Record, reuseLabels bool) error {
 			i.setLiveLabelLocked(id, i.next)
 			if i.config.Quantization == QuantSQ8 {
 				i.sq8[id] = quantizeSQ8Float32(v32)
+			} else if i.config.Quantization == QuantBQ {
+				i.bq[id] = quantizeBQFloat32(v32)
 			}
 		} else {
 			i.clearLiveLabelLocked(id)
 			if i.sq8 != nil {
 				delete(i.sq8, id)
 			}
+			if i.bq != nil {
+				delete(i.bq, id)
+			}
 		}
 		i.postings.remove(old)
+		if i.bm25 != nil {
+			i.bm25.remove(id)
+		}
 		if old.Revision != 0 && !old.Deleted {
 			i.live--
 		}
@@ -311,6 +368,9 @@ func (i *HNSWIndex) applyLocked(batch []Record, reuseLabels bool) error {
 			i.live++
 		}
 		i.postings.add(r)
+		if i.bm25 != nil {
+			i.bm25.add(r)
+		}
 		i.records[id] = i.storeRecord(r)
 		if i.rebuildDelta != nil {
 			i.rebuildDelta[id] = cloneRecord(r)
@@ -369,14 +429,59 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 		return nil, stats, ErrNotVisible
 	}
 	allowed := i.postings.selectIDs(q.Filter)
+	if len(q.FilterClauses) > 0 {
+		filtered := make(map[string]struct{})
+		if allowed != nil {
+			for id := range allowed {
+				r := i.records[id]
+				if !r.Deleted && matchFilterClauses(r.Payload, q.FilterClauses) {
+					filtered[id] = struct{}{}
+				}
+			}
+		} else {
+			for id, r := range i.records {
+				if !r.Deleted && matchFilterClauses(r.Payload, q.FilterClauses) {
+					filtered[id] = struct{}{}
+				}
+			}
+		}
+		allowed = filtered
+	}
 	matching := i.live
 	if allowed != nil {
 		matching = len(allowed)
 	}
+	hasVec := len(q.Vector) > 0 || len(q.VectorF32) > 0
+	if strings.TrimSpace(q.QueryText) != "" {
+		if matching == 0 {
+			stats.Plan = "bm25"
+			return []Hit{}, stats, nil
+		}
+		if !hasVec {
+			stats.Plan = "bm25"
+			lex := i.bm25.search(q.QueryText, q.TextFields, allowed, q.K)
+			return fuseHybridRRF(nil, lex, i.records, 0, q.RRFK, q.K), stats, nil
+		}
+		candK := min(max(q.K*4, 50), 1000)
+		denseQ := q
+		denseQ.QueryText = ""
+		denseQ.K = candK
+		denseHits, denseStats, err := i.searchWithStatsLocked(denseQ, returnExactHits)
+		if err != nil {
+			return nil, denseStats, err
+		}
+		lex := i.bm25.search(q.QueryText, q.TextFields, allowed, candK)
+		denseStats.Plan = "hybrid-rrf"
+		return fuseHybridRRF(denseHits, lex, i.records, q.HybridAlpha, q.RRFK, q.K), denseStats, nil
+	}
 	query, releaseQuery := acquireQueryFloat32(i.config.Metric, q)
 	defer releaseQuery()
+	var qBQ bqVec
+	if i.config.Quantization == QuantBQ {
+		qBQ = quantizeBQFloat32(query)
+	}
 	qVec := q.Vector
-	if i.config.Quantization != QuantF32 && i.config.Quantization != QuantSQ8 && len(qVec) == 0 && len(q.VectorF32) > 0 {
+	if i.config.Quantization != QuantF32 && i.config.Quantization != QuantSQ8 && i.config.Quantization != QuantBQ && len(qVec) == 0 && len(q.VectorF32) > 0 {
 		qVec = make([]float64, len(q.VectorF32))
 		for j, x := range q.VectorF32 {
 			qVec[j] = float64(x)
@@ -423,13 +528,27 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 				return materialize(best, i.records)
 			}
 		}
-		best := make(topK, 0, q.K)
+		candK := q.K
+		if i.config.Quantization == QuantBQ {
+			candK = min(max(q.K*4, 32), matching)
+		}
+		best := make(topK, 0, candK)
 		score := func(r Record) {
 			if r.Deleted {
 				return
 			}
 			stats.DistanceComputations++
-			best.offer(candidate{r.ID, r.Revision, i.scoreLocked(qVec, query, r, 0)}, q.K)
+			var dist float64
+			if i.config.Quantization == QuantBQ {
+				if bv, ok := i.bq[r.ID]; ok {
+					dist = bqDistance(i.config.Metric, qBQ, bv)
+				} else {
+					dist = i.scoreLocked(qVec, query, r, 0)
+				}
+			} else {
+				dist = i.scoreLocked(qVec, query, r, 0)
+			}
+			best.offer(candidate{r.ID, r.Revision, dist}, candK)
 		}
 		if allowed != nil {
 			for id := range allowed {
@@ -439,6 +558,9 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 			for _, r := range i.records {
 				score(r)
 			}
+		}
+		if i.config.Quantization == QuantBQ {
+			best = i.rerankBQLocked(query, best, q.K)
 		}
 		return materialize(best, i.records)
 	}
@@ -507,7 +629,11 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 		}
 		stats.DistanceComputations += computations
 		stats.Candidates += n
-		best := make(topK, 0, q.K)
+		candK := q.K
+		if i.config.Quantization == QuantBQ {
+			candK = min(max(q.K*4, 32), matching)
+		}
+		best := make(topK, 0, candK)
 		for idx := 0; idx < n; idx++ {
 			node := idsBuf[idx]
 			meta := i.nodes[node]
@@ -523,17 +649,27 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 			var dist float64
 			if i.config.Quantization == QuantF32 {
 				dist = float64(distsBuf[idx])
+			} else if i.config.Quantization == QuantBQ {
+				stats.DistanceComputations++
+				if bv, ok := i.bq[r.ID]; ok {
+					dist = bqDistance(i.config.Metric, qBQ, bv)
+				} else {
+					dist = i.scoreLocked(qVec, query, r, node)
+				}
 			} else {
 				stats.DistanceComputations++
 				dist = i.scoreLocked(qVec, query, r, node)
 			}
-			best.offer(candidate{r.ID, r.Revision, dist}, q.K)
+			best.offer(candidate{r.ID, r.Revision, dist}, candK)
 		}
 		releaseScratch()
 		if len(i.growing) > 0 {
-			stats.DistanceComputations += i.searchGrowingLocked(query, allowed, q.K, &best)
+			stats.DistanceComputations += i.searchGrowingLocked(query, allowed, candK, &best)
 		}
 		if len(best) >= need {
+			if i.config.Quantization == QuantBQ {
+				best = i.rerankBQLocked(query, best, q.K)
+			}
 			return materialize(best, i.records), stats, nil
 		}
 		maxBudget := limit
@@ -717,7 +853,9 @@ func (i *HNSWIndex) replaceGraphLocked(fresh *HNSWIndex) {
 	i.recordLabel = fresh.recordLabel
 	i.liveBits = fresh.liveBits
 	i.sq8 = fresh.sq8
+	i.bq = fresh.bq
 	i.postings = fresh.postings
+	i.bm25 = fresh.bm25
 	i.records = fresh.records
 	i.next = fresh.next
 	i.live = fresh.live

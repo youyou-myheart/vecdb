@@ -58,10 +58,10 @@ func indexPolicyFromEnv() (vector.IndexPolicy, error) {
 	}
 	if raw := os.Getenv("HNSW_QUANTIZATION"); raw != "" {
 		switch raw {
-		case vector.QuantF64, vector.QuantF32, vector.QuantSQ8:
+		case vector.QuantF64, vector.QuantF32, vector.QuantSQ8, vector.QuantBQ:
 			policy.Quantization = raw
 		default:
-			return policy, fmt.Errorf("HNSW_QUANTIZATION must be one of f64, f32, sq8")
+			return policy, fmt.Errorf("HNSW_QUANTIZATION must be one of f64, f32, sq8, bq")
 		}
 	}
 	if raw := os.Getenv("HNSW_GROWING_FLAT"); raw != "" {

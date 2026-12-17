@@ -1,0 +1,103 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fmeta
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fmeta
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: fmeta
+  ports:
+    - name: rpc
+      port: {{ .Values.fstore.fmeta.rpcPort }}
+      targetPort: rpc
+    - name: raft
+      port: {{ .Values.fstore.fmeta.raftPort }}
+      targetPort: raft
+    - name: admin
+      port: {{ .Values.fstore.fmeta.adminPort }}
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fmeta
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fmeta
+spec:
+  serviceName: {{ include "vecdb-fstore.fullname" . }}-fmeta
+  replicas: {{ .Values.fstore.fmeta.replicas }}
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: fmeta
+  template:
+    metadata:
+      labels:
+        {{- include "vecdb-fstore.labels" . | nindent 8 }}
+        app.kubernetes.io/component: fmeta
+    spec:
+      containers:
+        - name: fmeta
+          image: "{{ .Values.fstore.image.repository }}:{{ .Values.fstore.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - >
+              ORDINAL="${HOSTNAME##*-}";
+              NODE_ID="fmeta-$((ORDINAL + 1))";
+              exec /usr/local/bin/fmeta
+              --node-id="$NODE_ID"
+              --listen=0.0.0.0:{{ .Values.fstore.fmeta.rpcPort }}
+              --raft-listen=0.0.0.0:{{ .Values.fstore.fmeta.raftPort }}
+              --admin-listen=0.0.0.0:{{ .Values.fstore.fmeta.adminPort }}
+              --admin-token="$FSTORE_ADMIN_TOKEN"
+              --master="{{ include "vecdb-fstore.fullname" . }}-fmaster:{{ .Values.fstore.fmaster.rpcPort }}"
+              --data-dir=/var/lib/fmeta
+          env:
+            - name: FSTORE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vecdb-fstore.secretName" . }}
+                  key: fstore-admin-token
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.fstore.fmeta.rpcPort }}
+            - name: raft
+              containerPort: {{ .Values.fstore.fmeta.raftPort }}
+            - name: admin
+              containerPort: {{ .Values.fstore.fmeta.adminPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/fmeta
+          resources:
+            {{- toYaml .Values.fstore.fmeta.resources | nindent 12 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.fstore.storageClassName }}
+        storageClassName: {{ .Values.fstore.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.fstore.fmeta.storageSize }}

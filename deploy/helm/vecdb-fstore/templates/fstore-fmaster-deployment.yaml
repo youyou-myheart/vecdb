@@ -1,0 +1,74 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fmaster
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fmaster
+spec:
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: fmaster
+  ports:
+    - name: rpc
+      port: {{ .Values.fstore.fmaster.rpcPort }}
+      targetPort: rpc
+    - name: admin
+      port: {{ .Values.fstore.fmaster.adminPort }}
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fmaster
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+    app.kubernetes.io/component: fmaster
+spec:
+  replicas: {{ .Values.fstore.fmaster.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: fmaster
+  template:
+    metadata:
+      labels:
+        {{- include "vecdb-fstore.labels" . | nindent 8 }}
+        app.kubernetes.io/component: fmaster
+    spec:
+      containers:
+        - name: fmaster
+          image: "{{ .Values.fstore.image.repository }}:{{ .Values.fstore.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          command: ["/bin/sh", "-c"]
+          args:
+            - >
+              exec /usr/local/bin/fmaster
+              --listen=0.0.0.0:{{ .Values.fstore.fmaster.rpcPort }}
+              --admin-listen=0.0.0.0:{{ .Values.fstore.fmaster.adminPort }}
+              --admin-token="$FSTORE_ADMIN_TOKEN"
+          env:
+            - name: FSTORE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "vecdb-fstore.secretName" . }}
+                  key: fstore-admin-token
+          ports:
+            - name: rpc
+              containerPort: {{ .Values.fstore.fmaster.rpcPort }}
+            - name: admin
+              containerPort: {{ .Values.fstore.fmaster.adminPort }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            initialDelaySeconds: 3
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.fstore.fmaster.resources | nindent 12 }}

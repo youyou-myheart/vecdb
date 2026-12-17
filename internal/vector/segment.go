@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"os"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -79,6 +80,10 @@ func OpenSealedSegment(path string, cfg IndexConfig) (*SealedSegment, error) {
 	case QuantSQ8:
 		if hdr.VecLength != hdr.NodeCount*uint64(8+dim) {
 			return nil, errors.New("segment sq8 vector section length mismatch")
+		}
+	case QuantBQ:
+		if hdr.VecLength != hdr.NodeCount*uint64(QuantBQBytesPerVector(dim)) {
+			return nil, errors.New("segment bq vector section length mismatch")
 		}
 	case QuantF32:
 		if hdr.VecLength != 0 {
@@ -331,6 +336,11 @@ func (s *SealedSegment) scoreLocked(qVec []float64, qF32 []float32, label uint64
 		scale := math.Float32frombits(binary.LittleEndian.Uint32(s.mmapData[off+4 : off+8]))
 		codes := s.mmapData[off+8 : off+stride]
 		return sq8Distance(s.header.Metric, qF32, quantizedVec{min: lo, scale: scale, codes: codes})
+	case QuantBQ:
+		stride := uint64(QuantBQBytesPerVector(dim))
+		off := s.header.VecOffset + idx*stride
+		bv := decodeBQBytes(s.mmapData[off:off+stride], dim)
+		return bqDistance(s.header.Metric, quantizeBQFloat32(qF32), bv)
 	case QuantF32:
 		if v32, err := s.graph.Vector(label); err == nil {
 			return f32Distance(s.header.Metric, qF32, v32)
@@ -387,6 +397,44 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 	var stackLabels [densePostingThreshold]uint64
 	sel := s.postings.selectFilter(q.Filter, &stackLabels)
 	defer sel.release()
+	if len(q.FilterClauses) > 0 {
+		clauseBits := make([]uint64, len(s.liveBits))
+		clauseCount := 0
+		checkLabel := func(lbl uint64) {
+			if !s.isLiveLabelLocked(lbl) {
+				return
+			}
+			if matchFilterClauses(s.payloads[lbl-1], q.FilterClauses) {
+				clauseBits[lbl>>6] |= 1 << (lbl & 63)
+				clauseCount++
+			}
+		}
+		if sel.active {
+			if sel.bits != nil {
+				for wi, w := range sel.bits {
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						checkLabel(uint64(wi<<6 + bit))
+					}
+				}
+			} else {
+				for _, lbl := range sel.labels {
+					checkLabel(lbl)
+				}
+			}
+		} else {
+			for wi, w := range s.liveBits {
+				for w != 0 {
+					bit := bits.TrailingZeros64(w)
+					w &= w - 1
+					checkLabel(uint64(wi<<6 + bit))
+				}
+			}
+		}
+		sel.release()
+		sel = filterSelection{active: true, bits: clauseBits, count: clauseCount}
+	}
 
 	matching := s.live
 	if sel.active {
@@ -395,6 +443,62 @@ func (s *SealedSegment) Search(q Search, exactThreshold int) ([]Hit, QueryStats,
 	if matching == 0 {
 		stats.Plan = "exact"
 		return []Hit{}, stats, nil
+	}
+
+	if strings.TrimSpace(q.QueryText) != "" {
+		hasVec := len(q.Vector) > 0 || len(q.VectorF32) > 0
+		bm := newBM25Index()
+		recs := make(map[string]Record, matching)
+		addLabel := func(lbl uint64) {
+			if !s.isLiveLabelLocked(lbl) {
+				return
+			}
+			idx := int(lbl - 1)
+			r := Record{ID: s.ids[idx], Revision: s.revs[idx], Payload: s.payloads[idx]}
+			bm.add(r)
+			recs[r.ID] = r
+		}
+		if sel.active {
+			if sel.bits != nil {
+				for wi, w := range sel.bits {
+					for w != 0 {
+						bit := bits.TrailingZeros64(w)
+						w &= w - 1
+						addLabel(uint64(wi<<6 + bit))
+					}
+				}
+			} else {
+				for _, lbl := range sel.labels {
+					addLabel(lbl)
+				}
+			}
+		} else {
+			for wi, w := range s.liveBits {
+				for w != 0 {
+					bit := bits.TrailingZeros64(w)
+					w &= w - 1
+					addLabel(uint64(wi<<6 + bit))
+				}
+			}
+		}
+		if !hasVec {
+			stats.Plan = "bm25"
+			lex := bm.search(q.QueryText, q.TextFields, nil, q.K)
+			return fuseHybridRRF(nil, lex, recs, 0, q.RRFK, q.K), stats, nil
+		}
+		candK := min(max(q.K*4, 50), 1000)
+		denseQ := q
+		denseQ.QueryText = ""
+		denseQ.K = candK
+		s.mu.RUnlock()
+		denseHits, denseStats, err := s.Search(denseQ, exactThreshold)
+		s.mu.RLock()
+		if err != nil {
+			return nil, denseStats, err
+		}
+		lex := bm.search(q.QueryText, q.TextFields, nil, candK)
+		denseStats.Plan = "hybrid-rrf"
+		return fuseHybridRRF(denseHits, lex, recs, q.HybridAlpha, q.RRFK, q.K), denseStats, nil
 	}
 
 	query, releaseQuery := acquireQueryFloat32(s.header.Metric, q)

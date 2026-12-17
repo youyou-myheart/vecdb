@@ -135,6 +135,33 @@ func newMultiTenantHandler(base http.Handler, mgr *vector.CollectionManager, roo
 			return
 		}
 
+		// /v1/tenants/{tenant}/keys/rotate
+		if len(parts) == 3 && parts[1] == "keys" && parts[2] == "rotate" {
+			if r.Method != http.MethodPost {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			if ok, code, msg := authorize(r, tenantID, vector.RoleAdmin); !ok {
+				reply(w, code, map[string]string{"error": msg})
+				return
+			}
+			var req struct {
+				OldKeyID string      `json:"old_key_id"`
+				Role     vector.Role `json:"role,omitempty"`
+			}
+			if err := decode(w, r, &req); err != nil {
+				reply(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
+			res, err := mgr.RotateAPIKey(ctx, tenantID, req.OldKeyID, req.Role)
+			if err != nil {
+				reply(w, tenantErrorStatus(err), map[string]string{"error": err.Error()})
+				return
+			}
+			reply(w, http.StatusOK, res)
+			return
+		}
+
 		if parts[1] != "collections" {
 			reply(w, http.StatusNotFound, map[string]string{"error": "unknown tenant endpoint"})
 			return

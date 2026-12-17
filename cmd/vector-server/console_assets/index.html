@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>vecdb + FStore Ops Console</title>
+<style>
+  :root {
+    --bg: #0f172a; --panel: #1e293b; --panel-2: #0b1220; --border: #334155;
+    --text: #e2e8f0; --muted: #94a3b8; --accent: #38bdf8;
+    --ok: #22c55e; --warn: #f59e0b; --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); font-size: 14px; }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 20px; background: var(--panel-2); border-bottom: 1px solid var(--border); }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.3px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; background: #1e293b; border: 1px solid var(--border); }
+  .pill.ok { color: var(--ok); border-color: rgba(34,197,94,.4); }
+  .pill.warn { color: var(--warn); border-color: rgba(245,158,11,.4); }
+  .pill.err { color: var(--err); border-color: rgba(239,68,68,.4); }
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  input, select, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 6px 10px; }
+  button { cursor: pointer; background: #0284c7; border-color: #0369a1; font-weight: 600; }
+  button:hover { filter: brightness(1.1); }
+  button.secondary { background: var(--panel); border-color: var(--border); font-weight: 500; }
+  button.warn { background: #b45309; border-color: #92400e; }
+  button.danger { background: #b91c1c; border-color: #991b1b; }
+  button.sm { padding: 3px 8px; font-size: 12px; }
+  main { padding: 18px 20px; max-width: 1440px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 14px; }
+  .card .label { color: var(--muted); font-size: 12px; margin-bottom: 6px; }
+  .card .value { font-size: 22px; font-weight: 700; }
+  .section { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  .section-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 12px; }
+  .section h2 { margin: 0; font-size: 15px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+  tr:hover td { background: rgba(56,189,248,.05); }
+  .form-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
+  .form-field { display: flex; flex-direction: column; gap: 4px; }
+  .form-field label { font-size: 12px; color: var(--muted); }
+  .banner { padding: 10px 14px; border-radius: 8px; font-weight: 600; display: none; }
+  .banner.show { display: block; }
+  .banner.warn { background: rgba(245,158,11,.15); border: 1px solid var(--warn); color: #fde68a; }
+  .banner.err { background: rgba(239,68,68,.15); border: 1px solid var(--err); color: #fecaca; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .toast { position: fixed; right: 20px; bottom: 20px; background: #0f172a; border: 1px solid var(--accent); padding: 10px 14px; border-radius: 8px; display: none; z-index: 50; max-width: 420px; }
+  .toast.show { display: block; }
+</style>
+</head>
+<body>
+<header>
+  <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+    <h1>vecdb + FStore Ops Console</h1>
+    <span id="statusPill" class="pill warn">Disconnected</span>
+    <span id="nsPill" class="pill mono">ns: -</span>
+    <span id="uptimePill" class="pill mono">uptime: -</span>
+  </div>
+  <div class="toolbar">
+    <input id="tokenInput" type="password" placeholder="API_TOKEN (Bearer)" style="width:220px" />
+    <button onclick="saveTokenAndRefresh()">Connect</button>
+    <select id="refreshSel" onchange="setupTimer()">
+      <option value="0">Auto: Off</option>
+      <option value="2000">Auto: 2s</option>
+      <option value="5000" selected>Auto: 5s</option>
+    </select>
+    <button class="secondary" onclick="refreshAll()">Refresh</button>
+    <button id="roBtn" class="warn" onclick="toggleReadOnly()">Enable Read-Only</button>
+  </div>
+</header>
+
+<main>
+  <div id="errBanner" class="banner err"></div>
+  <div id="roBanner" class="banner warn">READ-ONLY MAINTENANCE MODE ACTIVE — Writes are rejected while reads and ops remain available.</div>
+
+  <div class="grid">
+    <div class="card"><div class="label">Live Vectors</div><div class="value" id="kpiLive">-</div></div>
+    <div class="card"><div class="label">Total WAL Lag</div><div class="value" id="kpiLag">-</div></div>
+    <div class="card"><div class="label">Growing Flat Queue</div><div class="value" id="kpiGrowing">-</div></div>
+    <div class="card"><div class="label">FStore Servers Online</div><div class="value" id="kpiFServers">-</div></div>
+    <div class="card"><div class="label">FStore Disks Healthy</div><div class="value" id="kpiDisks">-</div></div>
+    <div class="card"><div class="label">FMeta Shards Leader</div><div class="value" id="kpiShards">-</div></div>
+    <div class="card"><div class="label">Available Capacity</div><div class="value" id="kpiCap">-</div></div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>vecdb Partitions &amp; HNSW Catch-Up</h2>
+      <span class="mono" style="color:var(--muted)" id="partMeta"></span>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>Partition</th><th>Index</th><th>WAL Head</th><th>HNSW Cursor</th><th>WAL Lag</th><th>Live</th><th>Growing</th><th>Stale</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="partRows"><tr><td colspan="9" style="color:var(--muted)">Connect with API_TOKEN to load partitions.</td></tr></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section" id="fstoreSection">
+    <div class="section-head">
+      <h2>FStore Cluster Health &amp; Controls</h2>
+      <div class="toolbar">
+        <button class="secondary sm" onclick="fstoreOp('/v1/admin/fstore/probe', {server_id:''})">Probe All</button>
+        <button id="recPauseBtn" class="warn sm" onclick="toggleRecoveryPause()">Pause Recovery</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto;margin-bottom:14px;">
+      <table>
+        <thead>
+          <tr><th>FServer</th><th>Endpoint</th><th>Status</th><th>Chunks</th><th>Traffic Limit</th><th>Disks</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="fserverRows"><tr><td colspan="7" style="color:var(--muted)">FSTORE_MASTER_ADMIN not configured or disconnected.</td></tr></tbody>
+      </table>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead>
+          <tr><th>FMeta Node</th><th>Endpoint</th><th>Online / Ready</th><th>Draining</th><th>Shards</th><th>Actions</th></tr>
+        </thead>
+        <tbody id="fmetaRows"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>Runtime Hot-Config (No Restart Required)</h2>
+      <button class="sm" onclick="saveRuntimeConfig()">Apply Patch</button>
+    </div>
+    <div class="form-grid">
+      <div class="form-field"><label>default_ef_search (0..4096)</label><input id="cfgEF" type="number" /></div>
+      <div class="form-field"><label>slow_query_ms</label><input id="cfgSlowQ" type="number" /></div>
+      <div class="form-field"><label>slow_write_ms</label><input id="cfgSlowW" type="number" /></div>
+      <div class="form-field"><label>mutation_group_records (1..1024)</label><input id="cfgGrpRec" type="number" /></div>
+      <div class="form-field"><label>mutation_group_bytes</label><input id="cfgGrpBytes" type="number" /></div>
+      <div class="form-field"><label>sync_interval_ms (50..60000)</label><input id="cfgSyncMS" type="number" /></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <div class="section-head">
+      <h2>Control-Plane Audit Log</h2>
+      <div class="toolbar">
+        <input id="auditFilter" placeholder="Filter action (optional)" style="width:200px" />
+        <button class="secondary sm" onclick="refreshAudit()">Reload Audit</button>
+      </div>
+    </div>
+    <div style="overflow-x:auto">
+      <table>
+        <thead><tr><th>Time</th><th>Actor</th><th>Action</th><th>Target</th><th>Result</th><th>Detail</th></tr></thead>
+        <tbody id="auditRows"></tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let state = { readOnly: false, recoveryPaused: false };
+let timer = null;
+
+function getToken() { return sessionStorage.getItem('vecdb_api_token') || ''; }
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  setTimeout(() => el.classList.remove('show'), 3500);
+}
+function showErr(msg) {
+  const b = document.getElementById('errBanner');
+  if (!msg) { b.classList.remove('show'); return; }
+  b.textContent = msg;
+  b.classList.add('show');
+}
+function fmtBytes(b) {
+  if (b == null) return '-';
+  const u = ['B','KiB','MiB','GiB','TiB'];
+  let i = 0, v = Number(b);
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return v.toFixed(1) + ' ' + u[i];
+}
+async function api(path, opts = {}) {
+  const tok = getToken();
+  if (!tok) throw new Error('Enter API_TOKEN and click Connect');
+  const res = await fetch(path, {
+    ...opts,
+    headers: { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json', 'X-Admin-Actor': 'web-console', ...(opts.headers || {}) },
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error(`HTTP ${res.status}: ${text}`);
+  return text ? JSON.parse(text) : {};
+}
+function saveTokenAndRefresh() {
+  const v = document.getElementById('tokenInput').value.trim();
+  if (v) sessionStorage.setItem('vecdb_api_token', v);
+  refreshAll();
+  setupTimer();
+}
+function setupTimer() {
+  if (timer) clearInterval(timer);
+  const ms = Number(document.getElementById('refreshSel').value);
+  if (ms > 0 && getToken()) timer = setInterval(refreshAll, ms);
+}
+async function refreshAll() {
+  try {
+    const ov = await api('/v1/admin/overview');
+    showErr('');
+    const pill = document.getElementById('statusPill');
+    pill.textContent = 'Connected (' + (ov.storage_backend || 'unknown') + ')';
+    pill.className = 'pill ok';
+    document.getElementById('nsPill').textContent = 'ns: ' + (ov.namespace || '-');
+    document.getElementById('uptimePill').textContent = 'uptime: ' + Math.round(ov.uptime_seconds || 0) + 's';
+
+    const rc = ov.runtime_config || {};
+    state.readOnly = !!rc.read_only;
+    const roBanner = document.getElementById('roBanner');
+    roBanner.classList.toggle('show', state.readOnly);
+    if (rc.read_only_reason) roBanner.textContent = 'READ-ONLY MAINTENANCE MODE ACTIVE: ' + rc.read_only_reason;
+    const roBtn = document.getElementById('roBtn');
+    roBtn.textContent = state.readOnly ? 'Disable Read-Only' : 'Enable Read-Only';
+    roBtn.className = state.readOnly ? 'danger' : 'warn';
+
+    if (document.activeElement.tagName !== 'INPUT') {
+      document.getElementById('cfgEF').value = rc.default_ef_search ?? 0;
+      document.getElementById('cfgSlowQ').value = rc.slow_query_ms ?? 0;
+      document.getElementById('cfgSlowW').value = rc.slow_write_ms ?? 0;
+      document.getElementById('cfgGrpRec').value = rc.mutation_group_records ?? 32;
+      document.getElementById('cfgGrpBytes').value = rc.mutation_group_bytes ?? 2097152;
+      document.getElementById('cfgSyncMS').value = rc.sync_interval_ms ?? 500;
+    }
+
+    const parts = ov.partitions || [];
+    let totalGrowing = 0;
+    for (const p of parts) totalGrowing += (p.growing_records || 0);
+    const ps = ov.partitions_summary || {};
+    document.getElementById('kpiLive').textContent = ps.live_records ?? 0;
+    document.getElementById('kpiLag').textContent = ps.total_lag ?? 0;
+    document.getElementById('kpiGrowing').textContent = totalGrowing;
+    document.getElementById('partMeta').textContent = `count=${parts.length} | blobstate_domains=${(ov.blobstate_domains||[]).length}`;
+
+    document.getElementById('partRows').innerHTML = parts.map(p => `
+      <tr>
+        <td class="mono">${p.data_partition}</td>
+        <td class="mono">${p.index_partition}</td>
+        <td class="mono">${p.wal_head}</td>
+        <td class="mono">${p.hnsw_cursor}</td>
+        <td class="mono" style="color:${p.wal_lag>0?'var(--warn)':'var(--ok)'}">${p.wal_lag}</td>
+        <td class="mono">${p.live_records}</td>
+        <td class="mono">${p.growing_records || 0}</td>
+        <td class="mono">${p.stale_nodes}</td>
+        <td>
+          <button class="secondary sm" onclick="partOp(${p.data_partition},'sync')">Sync</button>
+          <button class="secondary sm" onclick="partOp(${p.data_partition},'checkpoint')">Checkpoint</button>
+          <button class="warn sm" onclick="partOp(${p.data_partition},'rebuild')">Rebuild</button>
+        </td>
+      </tr>`).join('') || '<tr><td colspan="9" style="color:var(--muted)">No partitions</td></tr>';
+
+    const fs = ov.fstore;
+    if (fs && fs.summary) {
+      const s = fs.summary;
+      state.recoveryPaused = !!fs.recovery_paused;
+      document.getElementById('recPauseBtn').textContent = state.recoveryPaused ? 'Resume Recovery' : 'Pause Recovery';
+      document.getElementById('kpiFServers').textContent = `${s.servers_online}/${s.servers_total}`;
+      document.getElementById('kpiDisks').textContent = `${s.disks_healthy}/${s.disks_total}`;
+      document.getElementById('kpiShards').textContent = `${s.shards_with_leader}/${s.shards_total}`;
+      document.getElementById('kpiCap').textContent = fmtBytes(s.capacity_available_bytes);
+
+      document.getElementById('fserverRows').innerHTML = (fs.servers || []).map(sv => `
+        <tr>
+          <td class="mono">${sv.id}</td>
+          <td class="mono">${sv.endpoint}</td>
+          <td><span class="pill ${sv.online && !sv.disabled ? 'ok' : 'warn'}">${sv.online ? (sv.disabled ? 'draining' : 'online') : 'offline'}</span></td>
+          <td class="mono">${sv.chunk_count}</td>
+          <td class="mono">${fmtBytes(sv.traffic_bytes_per_second)}/s</td>
+          <td class="mono">${(sv.disks||[]).map(d => `${d.id}:${d.healthy?'ok':'err'}(${fmtBytes(d.available_bytes)})`).join(', ')}</td>
+          <td>
+            <button class="${sv.disabled?'secondary':'warn'} sm" onclick="fstoreOp('/v1/admin/fstore/server/state',{server_id:'${sv.id}',disabled:${!sv.disabled}})">${sv.disabled?'Undrain':'Drain'}</button>
+            <button class="secondary sm" onclick="promptTraffic('${sv.id}',${sv.traffic_bytes_per_second||268435456})">Traffic</button>
+          </td>
+        </tr>`).join('');
+
+      document.getElementById('fmetaRows').innerHTML = (fs.fmetas || []).map(fm => `
+        <tr>
+          <td class="mono">${fm.node_id}</td>
+          <td class="mono">${fm.endpoint}</td>
+          <td><span class="pill ${fm.online && fm.ready ? 'ok' : 'err'}">${fm.online?'online':'offline'} / ${fm.ready?'ready':'not-ready'}</span></td>
+          <td class="mono">${fm.draining ? 'yes' : 'no'}</td>
+          <td class="mono">${(fm.shards||[]).map(sh => `s${sh.shard_id}${sh.leader?'*':''}`).join(', ')}</td>
+          <td>
+            <button class="${fm.draining?'secondary':'warn'} sm" onclick="fstoreOp('/v1/admin/fstore/fmeta/drain',{node_id:'${fm.node_id}',draining:${!fm.draining}})">${fm.draining?'Undrain':'Drain'}</button>
+          </td>
+        </tr>`).join('');
+    } else {
+      document.getElementById('kpiFServers').textContent = '-';
+      document.getElementById('kpiDisks').textContent = '-';
+      document.getElementById('kpiShards').textContent = '-';
+      document.getElementById('kpiCap').textContent = '-';
+    }
+    await refreshAudit();
+  } catch (e) {
+    document.getElementById('statusPill').textContent = 'Error';
+    document.getElementById('statusPill').className = 'pill err';
+    showErr(e.message);
+  }
+}
+async function refreshAudit() {
+  const act = document.getElementById('auditFilter').value.trim();
+  const q = '/v1/admin/audit?limit=50' + (act ? '&action=' + encodeURIComponent(act) : '');
+  const res = await api(q);
+  document.getElementById('auditRows').innerHTML = (res.entries || []).map(e => `
+    <tr>
+      <td class="mono">${new Date(e.ts_ms).toLocaleTimeString()}</td>
+      <td class="mono">${e.actor || '-'}</td>
+      <td class="mono">${e.action}</td>
+      <td class="mono">${e.target || '-'}</td>
+      <td><span class="pill ${e.ok ? 'ok' : 'err'}">${e.ok ? 'OK' : 'ERR'}</span></td>
+      <td class="mono">${e.error || JSON.stringify(e.detail || {})}</td>
+    </tr>`).join('') || '<tr><td colspan="6" style="color:var(--muted)">No audit entries yet.</td></tr>';
+}
+async function partOp(id, act) {
+  try {
+    await api(`/v1/admin/partitions/${id}/${act}`, { method: 'POST', body: '{}' });
+    toast(`Partition ${id} ${act} succeeded`);
+    refreshAll();
+  } catch (e) { toast('Failed: ' + e.message); }
+}
+async function toggleReadOnly() {
+  const next = !state.readOnly;
+  const reason = next ? (prompt('Maintenance reason:', 'planned maintenance') || 'maintenance') : '';
+  try {
+    await api('/v1/admin/readonly', { method: 'POST', body: JSON.stringify({ enabled: next, reason }) });
+    toast(next ? 'Read-only mode enabled' : 'Read-only mode disabled');
+    refreshAll();
+  } catch (e) { toast('Failed: ' + e.message); }
+}
+async function saveRuntimeConfig() {
+  const patch = {
+    default_ef_search: Number(document.getElementById('cfgEF').value),
+    slow_query_ms: Number(document.getElementById('cfgSlowQ').value),
+    slow_write_ms: Number(document.getElementById('cfgSlowW').value),
+    mutation_group_records: Number(document.getElementById('cfgGrpRec').value),
+    mutation_group_bytes: Number(document.getElementById('cfgGrpBytes').value),
+    sync_interval_ms: Number(document.getElementById('cfgSyncMS').value),
+  };
+  try {
+    await api('/v1/admin/config', { method: 'PATCH', body: JSON.stringify(patch) });
+    toast('Runtime config hot-updated');
+    refreshAll();
+  } catch (e) { toast('Failed: ' + e.message); }
+}
+async function fstoreOp(path, payload) {
+  try {
+    await api(path, { method: 'POST', body: JSON.stringify(payload) });
+    toast('FStore op succeeded: ' + path);
+    refreshAll();
+  } catch (e) { toast('Failed: ' + e.message); }
+}
+function toggleRecoveryPause() {
+  fstoreOp('/v1/admin/fstore/recovery/pause', { paused: !state.recoveryPaused });
+}
+function promptTraffic(id, cur) {
+  const v = prompt(`New traffic bytes/sec for ${id}:`, String(cur));
+  if (!v) return;
+  fstoreOp('/v1/admin/fstore/server/traffic', { server_id: id, bytes_per_second: Number(v) });
+}
+window.addEventListener('DOMContentLoaded', () => {
+  const tok = getToken();
+  if (tok) { document.getElementById('tokenInput').value = tok; refreshAll(); setupTimer(); }
+});
+</script>
+</body>
+</html>

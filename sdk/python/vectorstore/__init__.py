@@ -1,17 +1,39 @@
-"""Typed gRPC SDK. Responses are generated Protobuf messages; errors are grpc.RpcError."""
+"""Typed gRPC and HTTP SDK for vecdb + FStore."""
 import hashlib
 import math
 import threading
 import time
 
-import grpc
-from .v1 import vector_pb2 as messages
-from .v1.vector_pb2_grpc import VectorStoreStub
-from .query_route import ranked_partitions, initial_fanout
+from .http_client import AdminClient, HTTPClient, VecDBHTTPError
+
+try:
+    import grpc
+    from .v1 import vector_pb2 as messages
+    from .v1.vector_pb2_grpc import VectorStoreStub
+    from .query_route import ranked_partitions, initial_fanout
+except ImportError:  # pragma: no cover - allow stdlib HTTPClient/AdminClient without grpcio
+    grpc = None
+    messages = None
+    VectorStoreStub = None
+    ranked_partitions = None
+    initial_fanout = None
 
 
 class Client:
-    def __init__(self, target, token, *, timeout=30.0, tls=False, root_certificates=None, search_refresh_interval=5.0):
+    def __init__(
+        self,
+        target,
+        token,
+        *,
+        timeout=30.0,
+        tls=False,
+        root_certificates=None,
+        search_refresh_interval=5.0,
+        tenant_id=None,
+        collection=None,
+    ):
+        if grpc is None:
+            raise RuntimeError('grpcio and protobuf are required for gRPC Client; use HTTPClient or AdminClient instead')
         if not target or not token or not math.isfinite(timeout) or timeout <= 0:
             raise ValueError('target, token and positive timeout required')
         if root_certificates is not None and not tls:
@@ -19,7 +41,7 @@ class Client:
         if not math.isfinite(search_refresh_interval) or search_refresh_interval <= 0:
             raise ValueError('search_refresh_interval must be positive')
         options = [('grpc.max_receive_message_length', 64 << 20),
-                   ('grpc.max_send_message_length', 1 << 20),
+                   ('grpc.max_send_message_length', 16 << 20),
                    ('grpc.enable_retries', 0)]
         credentials = grpc.ssl_channel_credentials(root_certificates) if tls else None
         self._channel = lambda address: (grpc.secure_channel(address, credentials, options=options)
@@ -33,7 +55,12 @@ class Client:
         self._closed = False
         self.stub = VectorStoreStub(self.channel)
         self.timeout = timeout
-        self.metadata = (('authorization', 'Bearer ' + token),)
+        md = [('authorization', 'Bearer ' + token)]
+        if tenant_id:
+            md.append(('x-tenant-id', tenant_id))
+        if collection:
+            md.append(('x-collection', collection))
+        self.metadata = tuple(md)
         self._search_refresh_interval = search_refresh_interval
         self._search_snapshot = None
         self._search_refresh_lock = threading.Lock()
@@ -158,6 +185,33 @@ class Client:
         if expected_revision is not None:
             request.expected_revision = expected_revision
         return self._write('Put', request, timeout)
+
+    def put_batch(self, items, *, timeout=None):
+        """Batch upsert records. Uses native PutBatch RPC if generated stub exposes it, else sequential Put."""
+        if hasattr(self.stub, 'PutBatch') and hasattr(messages, 'PutBatchRequest'):
+            reqs = []
+            for item in items:
+                req = messages.PutRequest(
+                    id=item['id'],
+                    vector=item['vector'],
+                    payload=item.get('payload') or {},
+                    request_id=item['request_id'],
+                )
+                if item.get('expected_revision') is not None:
+                    req.expected_revision = item['expected_revision']
+                reqs.append(req)
+            return self._call(self.stub.PutBatch, messages.PutBatchRequest(items=reqs), timeout)
+        return [
+            self.put(
+                item['id'],
+                item['vector'],
+                request_id=item['request_id'],
+                payload=item.get('payload'),
+                expected_revision=item.get('expected_revision'),
+                timeout=timeout,
+            )
+            for item in items
+        ]
 
     def insert(self, id, vector, *, request_id, payload=None, timeout=None):
         return self.put(id, vector, request_id=request_id, payload=payload, expected_revision=0, timeout=timeout)

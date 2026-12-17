@@ -1,0 +1,12 @@
+apiVersion: v2
+name: vecdb-fstore
+description: Production Helm chart for vecdb + FStore (FServer, FMeta Raft, FMaster, and vecdb vector-server with built-in Web Console, Prometheus ServiceMonitor, PDB, and optional gRPC mTLS).
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - vecdb
+  - fstore
+  - vector-database
+  - hnsw
+  - rag

@@ -1,0 +1,40 @@
+{{- if .Values.pdb.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-vecdb
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.vecdbMinAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: vecdb
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fmeta
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.fmetaMinAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: fmeta
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "vecdb-fstore.fullname" . }}-fserver
+  labels:
+    {{- include "vecdb-fstore.labels" . | nindent 4 }}
+spec:
+  minAvailable: {{ .Values.pdb.fserverMinAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: fserver
+{{- end }}

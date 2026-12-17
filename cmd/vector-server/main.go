@@ -6,7 +6,6 @@ import (
 	"errors"
 	"example.com/vector-storage/internal/rpcserver"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
 	"log"
 	"net"
 	"net/http"
@@ -293,9 +292,9 @@ func main() {
 			log.Fatal("service does not support gRPC")
 		}
 		var options []grpc.ServerOption
-		cert, key := os.Getenv("GRPC_TLS_CERT"), os.Getenv("GRPC_TLS_KEY")
-		if cert != "" || key != "" {
-			creds, err := credentials.NewServerTLSFromFile(cert, key)
+		cert, key, ca := os.Getenv("GRPC_TLS_CERT"), os.Getenv("GRPC_TLS_KEY"), os.Getenv("GRPC_TLS_CA")
+		if cert != "" || key != "" || ca != "" {
+			creds, err := loadGRPCServerTLS(cert, key, ca)
 			if err != nil {
 				log.Fatal(err)
 			}

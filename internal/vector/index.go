@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -19,6 +20,7 @@ const (
 	QuantF64  = "f64"
 	QuantF32  = "f32"
 	QuantSQ8  = "sq8"
+	QuantBQ   = "bq"
 )
 
 func normalizeMetric(m string) string {
@@ -33,11 +35,11 @@ func validMetric(m string) bool {
 }
 
 func validQuantization(q string) bool {
-	return q == QuantNone || q == QuantF64 || q == QuantF32 || q == QuantSQ8
+	return q == QuantNone || q == QuantF64 || q == QuantF32 || q == QuantSQ8 || q == QuantBQ
 }
 
 func isCompactQuantization(q string) bool {
-	return q == QuantF32 || q == QuantSQ8
+	return q == QuantF32 || q == QuantSQ8 || q == QuantBQ
 }
 
 func metricDistance(metric string, a, b []float64) float64 {
@@ -188,6 +190,11 @@ type Search struct {
 	VectorF32       []float32          `json:"vector_f32,omitempty"`
 	K               int                `json:"k"`
 	Filter          map[string]string  `json:"filter"`
+	FilterClauses   []FilterClause     `json:"filter_clauses,omitempty"`
+	QueryText       string             `json:"query_text,omitempty"`
+	TextFields      []string           `json:"text_fields,omitempty"`
+	HybridAlpha     float64            `json:"hybrid_alpha,omitempty"`
+	RRFK            int                `json:"rrf_k,omitempty"`
 	MinVisible      *Token             `json:"min_visible,omitempty"`
 }
 type Hit struct {
@@ -236,32 +243,60 @@ func (i *ExactIndex) Snapshot() []Record {
 	return out
 }
 func (i *ExactIndex) Search(q Search) ([]Hit, error) {
-	if e := ValidateVector(q.Vector, i.dimension); e != nil {
+	if e := validateQuery(q, i.dimension); e != nil {
 		return nil, e
-	}
-	if q.K < 1 || q.K > 1000 {
-		return nil, errors.New("k must be between 1 and 1000")
 	}
 	i.mu.RLock()
 	defer i.mu.RUnlock()
 	if q.MinVisible != nil {
-		if q.MinVisible.ID == "" || q.MinVisible.Revision == 0 {
-			return nil, errors.New("invalid visibility token")
-		}
 		if i.records[q.MinVisible.ID].Revision < q.MinVisible.Revision {
 			return nil, ErrNotVisible
 		}
 	}
-	best := make(topK, 0, q.K)
-	for _, r := range i.records {
-		if r.Deleted || !matches(r, q.Filter) {
-			continue
+	hasVec := len(q.Vector) > 0 || len(q.VectorF32) > 0
+	qVec := q.Vector
+	if len(qVec) == 0 && len(q.VectorF32) > 0 {
+		qVec = make([]float64, len(q.VectorF32))
+		for j, x := range q.VectorF32 {
+			qVec[j] = float64(x)
 		}
-		best.offer(candidate{r.ID, r.Revision, metricDistance(i.metric, q.Vector, r.Vector)}, q.K)
 	}
-	out := materialize(best, i.records)
-
-	return out, nil
+	var dense []Hit
+	if hasVec {
+		candK := q.K
+		if strings.TrimSpace(q.QueryText) != "" {
+			candK = min(max(q.K*4, 50), 1000)
+		}
+		best := make(topK, 0, candK)
+		for _, r := range i.records {
+			if r.Deleted || !matchesAllFilters(r, q.Filter, q.FilterClauses) {
+				continue
+			}
+			best.offer(candidate{r.ID, r.Revision, metricDistance(i.metric, qVec, r.Vector)}, candK)
+		}
+		dense = materialize(best, i.records)
+	}
+	if strings.TrimSpace(q.QueryText) != "" {
+		bm := newBM25Index()
+		allowed := make(map[string]struct{})
+		for _, r := range i.records {
+			if r.Deleted || !matchesAllFilters(r, q.Filter, q.FilterClauses) {
+				continue
+			}
+			bm.add(r)
+			allowed[r.ID] = struct{}{}
+		}
+		candK := q.K
+		if hasVec {
+			candK = min(max(q.K*4, 50), 1000)
+		}
+		lex := bm.search(q.QueryText, q.TextFields, allowed, candK)
+		if !hasVec {
+			return fuseHybridRRF(nil, lex, i.records, 0, q.RRFK, q.K), nil
+		}
+		return fuseHybridRRF(dense, lex, i.records, q.HybridAlpha, q.RRFK, q.K), nil
+	}
+	return dense, nil
 }
 
 // Callers must not be able to mutate an active query view via shared maps/slices.
@@ -354,17 +389,31 @@ func validateBatch(batch []Record, d int) error {
 	return nil
 }
 func validateQuery(q Search, d int) error {
-	if len(q.VectorF32) > 0 {
-		if err := ValidateVectorF32(q.VectorF32, d); err != nil {
-			return err
+	hasVec := len(q.VectorF32) > 0 || len(q.Vector) > 0
+	hasText := strings.TrimSpace(q.QueryText) != ""
+	if hasVec {
+		if len(q.VectorF32) > 0 {
+			if err := ValidateVectorF32(q.VectorF32, d); err != nil {
+				return err
+			}
+		} else {
+			if err := ValidateVector(q.Vector, d); err != nil {
+				return err
+			}
 		}
-	} else {
+	} else if !hasText {
 		if err := ValidateVector(q.Vector, d); err != nil {
 			return err
 		}
 	}
 	if q.K < 1 || q.K > 1000 {
 		return errors.New("k must be between 1 and 1000")
+	}
+	if err := validateFilterClauses(q.FilterClauses); err != nil {
+		return err
+	}
+	if err := validateHybridParams(q); err != nil {
+		return err
 	}
 	if q.MinVisible != nil && (q.MinVisible.ID == "" || q.MinVisible.Revision == 0) {
 		return errors.New("invalid visibility token")

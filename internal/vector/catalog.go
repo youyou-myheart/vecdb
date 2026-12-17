@@ -2,6 +2,7 @@ package vector
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -482,6 +483,83 @@ func (c *Catalog) DropCollection(ctx context.Context, tenantID, name string) (Co
 	}
 	delete(c.collections[tenantID], name)
 	return col, nil
+}
+
+type RotateAPIKeyResult struct {
+	TenantID     string `json:"tenant_id"`
+	KeyID        string `json:"key_id"`
+	Secret       string `json:"secret"`
+	Role         Role   `json:"role"`
+	RevokedKeyID string `json:"revoked_key_id,omitempty"`
+}
+
+// RotateAPIKey issues a new random API key for the tenant and optionally
+// disables an existing key atomically in the catalog (and backing repository).
+func (c *Catalog) RotateAPIKey(ctx context.Context, tenantID, oldKeyID string, roleOverride Role) (RotateAPIKeyResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t, ok := c.tenants[tenantID]
+	if !ok {
+		return RotateAPIKeyResult{}, ErrNotFound
+	}
+	updated := cloneTenant(t)
+	role := roleOverride
+	revoked := ""
+	if oldKeyID != "" {
+		found := false
+		for idx := range updated.APIKeys {
+			if updated.APIKeys[idx].KeyID == oldKeyID {
+				updated.APIKeys[idx].Disabled = true
+				found = true
+				revoked = oldKeyID
+				if role == "" {
+					role = updated.APIKeys[idx].Role
+				}
+				break
+			}
+		}
+		if !found {
+			return RotateAPIKeyResult{}, ErrNotFound
+		}
+	}
+	if role == "" {
+		role = RoleWriter
+	}
+	if !validRole(role) {
+		return RotateAPIKeyResult{}, errors.New("invalid role")
+	}
+	rawBytes := make([]byte, 32)
+	if _, err := rand.Read(rawBytes); err != nil {
+		return RotateAPIKeyResult{}, err
+	}
+	secret := "vdb_" + hex.EncodeToString(rawBytes)
+	keyID := "key-" + uuid.NewString()[:8]
+	updated.APIKeys = append(updated.APIKeys, APIKeyRecord{
+		KeyID:     keyID,
+		TokenHash: HashAPIToken(secret),
+		Role:      role,
+	})
+	if c.repo != nil {
+		tx, err := c.repo.begin()
+		if err != nil {
+			return RotateAPIKeyResult{}, err
+		}
+		defer tx.Rollback()
+		if err := putJSON(tx, c.tenantKey(tenantID), updated); err != nil {
+			return RotateAPIKeyResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return RotateAPIKeyResult{}, err
+		}
+	}
+	c.tenants[tenantID] = updated
+	return RotateAPIKeyResult{
+		TenantID:     tenantID,
+		KeyID:        keyID,
+		Secret:       secret,
+		Role:         role,
+		RevokedKeyID: revoked,
+	}, nil
 }
 
 func ParseBearerToken(header string) string {

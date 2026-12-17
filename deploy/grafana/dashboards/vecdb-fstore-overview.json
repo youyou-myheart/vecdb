@@ -1,0 +1,78 @@
+{
+  "id": null,
+  "uid": "vecdb-fstore-overview",
+  "title": "vecdb + FStore Production Overview",
+  "tags": ["vecdb", "fstore", "vector-db"],
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1, "type": "stat", "title": "Total Live Vectors",
+      "gridPos": {"x": 0, "y": 0, "w": 4, "h": 4},
+      "targets": [{"expr": "sum(vecdb_partition_live_records)"}]
+    },
+    {
+      "id": 2, "type": "stat", "title": "Total WAL Lag",
+      "gridPos": {"x": 4, "y": 0, "w": 4, "h": 4},
+      "targets": [{"expr": "sum(vecdb_partition_wal_lag)"}]
+    },
+    {
+      "id": 3, "type": "stat", "title": "Growing Flat Records",
+      "gridPos": {"x": 8, "y": 0, "w": 4, "h": 4},
+      "targets": [{"expr": "sum(vecdb_partition_growing_records)"}]
+    },
+    {
+      "id": 4, "type": "stat", "title": "FStore Servers Online",
+      "gridPos": {"x": 12, "y": 0, "w": 4, "h": 4},
+      "targets": [{"expr": "fstore_fmaster_servers_online"}]
+    },
+    {
+      "id": 5, "type": "stat", "title": "FStore Shards With Leader",
+      "gridPos": {"x": 16, "y": 0, "w": 4, "h": 4},
+      "targets": [{"expr": "fstore_fmaster_shards_with_leader"}]
+    },
+    {
+      "id": 6, "type": "stat", "title": "Read-Only Mode",
+      "gridPos": {"x": 20, "y": 0, "w": 4, "h": 4},
+      "targets": [{"expr": "vecdb_runtime_read_only"}]
+    },
+    {
+      "id": 7, "type": "timeseries", "title": "Per-Partition WAL Lag",
+      "gridPos": {"x": 0, "y": 4, "w": 12, "h": 7},
+      "targets": [{"expr": "vecdb_partition_wal_lag", "legendFormat": "p{{partition}}"}]
+    },
+    {
+      "id": 8, "type": "timeseries", "title": "BlobState Append Rate (ops/s)",
+      "gridPos": {"x": 12, "y": 4, "w": 12, "h": 7},
+      "targets": [{"expr": "sum by (domain) (rate(vecdb_blobstate_appends_total[1m]))", "legendFormat": "{{domain}}"}]
+    },
+    {
+      "id": 9, "type": "timeseries", "title": "BlobState Append Throughput (bytes/s)",
+      "gridPos": {"x": 0, "y": 11, "w": 12, "h": 7},
+      "targets": [{"expr": "sum(rate(vecdb_blobstate_append_bytes_total[1m]))", "legendFormat": "total_bytes_s"}]
+    },
+    {
+      "id": 10, "type": "timeseries", "title": "FStore FServer Traffic Granted (bytes/s by lane)",
+      "gridPos": {"x": 12, "y": 11, "w": 12, "h": 7},
+      "targets": [{"expr": "sum by (lane) (rate(fstore_fserver_traffic_granted_bytes_total[1m]))", "legendFormat": "{{lane}}"}]
+    },
+    {
+      "id": 11, "type": "timeseries", "title": "FStore Cluster Available vs Total Capacity (bytes)",
+      "gridPos": {"x": 0, "y": 18, "w": 12, "h": 7},
+      "targets": [
+        {"expr": "fstore_fmaster_capacity_available_bytes", "legendFormat": "available"},
+        {"expr": "fstore_fmaster_capacity_total_bytes", "legendFormat": "total"}
+      ]
+    },
+    {
+      "id": 12, "type": "timeseries", "title": "vecdb Go Heap & Goroutines",
+      "gridPos": {"x": 12, "y": 18, "w": 12, "h": 7},
+      "targets": [
+        {"expr": "vecdb_go_heap_alloc_bytes", "legendFormat": "heap_bytes"},
+        {"expr": "vecdb_go_goroutines", "legendFormat": "goroutines"}
+      ]
+    }
+  ]
+}

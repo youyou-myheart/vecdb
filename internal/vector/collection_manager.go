@@ -24,6 +24,8 @@ type collectionRuntime struct {
 func estimateBytesPerRecord(dim int, quant string) int64 {
 	// Approximate RAM/mmap footprint per live record (HNSW links + vector + metadata).
 	switch quant {
+	case QuantBQ:
+		return int64(QuantBQBytesPerVector(dim)) + 256
 	case QuantSQ8:
 		return int64(dim) + 256
 	case QuantF32:
@@ -113,6 +115,10 @@ func (m *CollectionManager) DeleteTenant(ctx context.Context, tenantID string) e
 
 func (m *CollectionManager) Authenticate(rawToken string) (string, Role, bool) {
 	return m.catalog.Authenticate(rawToken)
+}
+
+func (m *CollectionManager) RotateAPIKey(ctx context.Context, tenantID, oldKeyID string, role Role) (RotateAPIKeyResult, error) {
+	return m.catalog.RotateAPIKey(ctx, tenantID, oldKeyID, role)
 }
 
 func initialCentroids(dim, count int, metric string) [][]float64 {

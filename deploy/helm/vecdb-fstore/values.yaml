@@ -1,0 +1,96 @@
+global:
+  imagePullPolicy: IfNotPresent
+
+auth:
+  # In production, prefer auth.existingSecret containing keys `api-token` and `fstore-admin-token`.
+  existingSecret: ""
+  apiToken: "change-me-in-production"
+  fstoreAdminToken: "change-me-fstore-admin"
+
+fstore:
+  image:
+    repository: ghcr.io/youyou-myheart/fstore
+    tag: latest
+  storageClassName: ""
+  fmaster:
+    replicas: 1
+    rpcPort: 19000
+    adminPort: 19100
+    resources:
+      requests:
+        cpu: 250m
+        memory: 256Mi
+      limits:
+        cpu: "1"
+        memory: 1Gi
+  fmeta:
+    replicas: 3
+    rpcPort: 19200
+    raftPort: 19210
+    adminPort: 19220
+    storageSize: 20Gi
+    resources:
+      requests:
+        cpu: 500m
+        memory: 512Mi
+      limits:
+        cpu: "2"
+        memory: 2Gi
+  fserver:
+    replicas: 3
+    rpcPort: 19300
+    adminPort: 19310
+    storageSize: 100Gi
+    resources:
+      requests:
+        cpu: "1"
+        memory: 2Gi
+      limits:
+        cpu: "4"
+        memory: 8Gi
+
+vecdb:
+  image:
+    repository: ghcr.io/youyou-myheart/vecdb-fstore
+    tag: latest
+  replicas: 2
+  httpPort: 8080
+  grpcPort: 9090
+  env:
+    STORAGE_BACKEND: "fstore"
+    DATA_BACKEND: "txn"
+    FSTORE_POOL: "vecdb"
+    FSTORE_BUCKET: "vecdb-objects"
+    FSTORE_WRITE_BLOCK_BYTES: "4194304"
+    FSTORE_FHA_BOOTSTRAP: "true"
+    DIMENSION: "768"
+    PARTITIONS: "4"
+    HNSW_METRIC: "cosine"
+    HNSW_QUANTIZATION: "f32"
+    HNSW_GROWING_FLAT: "true"
+    FSTORE_PARTITION_DOMAINS: "true"
+    VECDB_MUTATION_GROUP_RECORDS: "256"
+    VECDB_MUTATION_GROUP_BYTES: "16777216"
+    NAMESPACE: "prod/default"
+  mtls:
+    enabled: false
+    secretName: "" # Secret containing tls.crt, tls.key, ca.crt
+  resources:
+    requests:
+      cpu: "2"
+      memory: 4Gi
+    limits:
+      cpu: "8"
+      memory: 16Gi
+
+pdb:
+  enabled: true
+  vecdbMinAvailable: 1
+  fmetaMinAvailable: 2
+  fserverMinAvailable: 2
+
+serviceMonitor:
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  labels: {}

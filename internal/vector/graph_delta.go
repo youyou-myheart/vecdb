@@ -36,6 +36,8 @@ type savedAux struct {
 	hasLabel bool
 	sq       quantizedVec
 	hasSQ    bool
+	bq       bqVec
+	hasBQ    bool
 }
 
 func (i *HNSWIndex) captureAuxLocked(ids []string) map[string]savedAux {
@@ -48,6 +50,9 @@ func (i *HNSWIndex) captureAuxLocked(ids []string) map[string]savedAux {
 		s.label, s.hasLabel = i.recordLabel[id]
 		if i.sq8 != nil {
 			s.sq, s.hasSQ = i.sq8[id]
+		}
+		if i.bq != nil {
+			s.bq, s.hasBQ = i.bq[id]
 		}
 		saved[id] = s
 	}
@@ -65,6 +70,13 @@ func (i *HNSWIndex) restoreAuxLocked(saved map[string]savedAux) {
 				i.sq8[id] = s.sq
 			} else {
 				delete(i.sq8, id)
+			}
+		}
+		if i.bq != nil {
+			if s.hasBQ {
+				i.bq[id] = s.bq
+			} else {
+				delete(i.bq, id)
 			}
 		}
 	}
@@ -143,6 +155,9 @@ func (i *HNSWIndex) changeRecordsLocked(changes []RecordChange, reverse bool) {
 			from, to = to, from
 		}
 		i.postings.remove(from)
+		if i.bm25 != nil {
+			i.bm25.remove(from.ID)
+		}
 		if from.Revision != 0 && !from.Deleted {
 			i.live--
 		}
@@ -152,15 +167,24 @@ func (i *HNSWIndex) changeRecordsLocked(changes []RecordChange, reverse bool) {
 			if i.sq8 != nil {
 				delete(i.sq8, from.ID)
 			}
+			if i.bq != nil {
+				delete(i.bq, from.ID)
+			}
 		} else {
 			i.records[to.ID] = i.storeRecord(to)
 			i.postings.add(to)
+			if i.bm25 != nil {
+				i.bm25.add(to)
+			}
 			if !to.Deleted {
 				i.live++
 			} else {
 				i.clearLiveLabelLocked(to.ID)
 				if i.sq8 != nil {
 					delete(i.sq8, to.ID)
+				}
+				if i.bq != nil {
+					delete(i.bq, to.ID)
 				}
 			}
 		}
@@ -277,6 +301,10 @@ func (i *HNSWIndex) applyDeltaLocked(d GraphDelta, reverse bool, saved map[strin
 			if i.config.Quantization == QuantSQ8 {
 				if r, ok := afterByID[m.ID]; ok && !r.Deleted {
 					i.sq8[m.ID] = quantizeSQ8Float32(graphFloat32Vector(i.config.Metric, r.Vector))
+				}
+			} else if i.config.Quantization == QuantBQ {
+				if r, ok := afterByID[m.ID]; ok && !r.Deleted {
+					i.bq[m.ID] = quantizeBQFloat32(graphFloat32Vector(i.config.Metric, r.Vector))
 				}
 			}
 		}
