@@ -136,8 +136,14 @@ def main():
         assert code == 200 and "fstore_fmaster_servers_online 5" in metrics, metrics
         code, meta_metrics = http_req(f"http://{admin_addrs[6]}/metrics", fstore_admin_token)
         assert code == 200 and "fstore_fmeta_ready 1" in meta_metrics, meta_metrics
+        code, meta_status = http_req(f"http://{admin_addrs[6]}/v1/status", fstore_admin_token)
+        assert code == 200 and '"fha_election_timeout_ms":2500' in meta_status and '"fha_rpc_timeout_ms":200' in meta_status, meta_status
         code, srv_metrics = http_req(f"http://{admin_addrs[0]}/metrics", fstore_admin_token)
         assert code == 200 and "fstore_fserver_traffic_rate_bytes_per_second" in srv_metrics, srv_metrics
+        assert 'fstore_fserver_traffic_granted_bytes_total{lane="meta_express"}' in srv_metrics, srv_metrics
+        assert "fstore_fserver_metaspace_writes_total" in srv_metrics, srv_metrics
+        code, srv_status = http_req(f"http://{admin_addrs[0]}/v1/status", fstore_admin_token)
+        assert code == 200 and '"metaspace_qos":{' in srv_status, srv_status
         code, local_tr = http_req(f"http://{admin_addrs[0]}/v1/ops/traffic", fstore_admin_token, "POST", {"bytes_per_second": 536870912})
         assert code == 200 and "536870912" in local_tr, (code, local_tr)
         print("PASS 2/5: Direct FStore fmaster/fmeta/chunk_server /readyz, /metrics, /v1/ops/traffic", flush=True)

@@ -34,6 +34,7 @@
 | `sdk/python/tests/test_admin_and_mcp.py` | 0.52 s | HTTP/Admin SDK + MCP JSON-RPC 2.0 全链路 | Bearer 鉴权 + 多租户 Header 校验 | **3/3 PASS** |
 | `scripts/test_vecdb_backup.py` | 0.64 s | 分页导出 + 批量恢复 + `--verify` + **SHA-256 篡改拒绝** | 1 字节损坏防恢复校验 | **PASS** |
 | `FStore` C++ `admin_http_test` (`ctest -R ^admin_http$`) | < 0.01 s | 嵌入式 Admin HTTP JSON/401/400/8 线程并发/审计 | Release `-O3` 断言宏 `REQUIRE` | **PASS** |
+| `FStore` C++ `metaspace_qos_test` + 全量 `ctest -L unit`（59 项） | 11.91 s | `MetaspaceQoS` 快速通道抢占、防饥饿并发 `fdatasync` 限流、独立 `--meta-dir` 旁路、`FMeta` 防抖超时及全量 59 项 C++/Go SDK 单测 | Release `-O3` + `fmeta_onebox` / `named_space_onebox` | **59/59 PASS** |
 
 ---
 
@@ -77,16 +78,16 @@
 | `fstore+grpc`: Primary ANN Search (`ef=64`) | **61,818 QPS** *(历史峰值 68,564)* | `1.84 ms` | `4.52 ms` | `7.34 ms` |
 | `fstore+http`: Primary ANN Search (`ef=64`) | **56,669 QPS** | `2.18 ms` | `4.79 ms` | `6.79 ms` |
 
-### 5.2 8 分区峰值持久化写极限 & 停写后最后一条记录 ANN 可见耗时（3 副本 `fdatasync`，0 错误）
+### 5.2 8 分区峰值持久化写极限 & 停写后最后一条记录 ANN 可见耗时（3 副本 `fdatasync`，连续三轮共 936,829 条 0 错误）
 
 | 5 秒突发写场景 (`PARTITIONS=8`, `FSTORE_PARTITION_DOMAINS=true`) | 索引模式 | 持久化写吞吐 | 停写后 `Point Get` | 最后一条记录 **ANN 可见** | **8/8 分片全部追平** |
 |---|---|---:|---:|---:|---:|
-| `PutBatch x256`（热点 4096 key） | Sync HNSW | **68,901 writes/s** | 即时 (`282 µs`) | `4.18 s` | `4.38 s` |
-| `PutBatch x256`（热点 4096 key） | **`HNSW_GROWING_FLAT=true`** | **74,698 writes/s** *(峰值 86,467)* | 即时 (`3.62 ms`) | **`716 ms`（快 5.8×）** | **`716 ms`** |
-| `PutBatch x256`（100% 唯一新向量） | Sync HNSW（基线） | **70,907 writes/s** | 即时 (`293 µs`) | `10.35 s` | `10.40 s` |
-| `PutBatch x256`（100% 唯一新向量） | **`HNSW_GROWING_FLAT=true`** | **48,725 writes/s** *(峰值 55,101)* | 即时 (`313 µs`) | **`676 ms`（快 15.3×）** | **`676 ms`** |
-| `Single Put 512w`（100% 唯一新向量） | Sync HNSW | **25,688 writes/s** | 即时 (`423 µs`) | `1.82 s` | `1.88 s` |
-| `Single Put 512w`（100% 唯一新向量） | **`HNSW_GROWING_FLAT=true`** | **21,797 writes/s** | 即时 (`893 µs`) | **`448 ms`（快 4.1×）** | **`448 ms`** |
+| `PutBatch x256`（热点 4096 key） | **Sync HNSW + `MetaspaceQoS`** | **`83,067 writes/s`**（P50 `139.2 ms`） | 即时 (`383 µs`) | `4.35 s` | `4.41 s` |
+| `PutBatch x256`（热点 4096 key） | **`HNSW_GROWING_FLAT=true`** | **74,698 writes/s** *(峰值 86,467)* | 即时 (`3.62 ms`) | **`716 ms`（快 6.1×）** | **`716 ms`** |
+| `PutBatch x256`（100% 唯一新向量） | **Sync HNSW + `MetaspaceQoS`** | **`72,580 writes/s`**（P50 `152.7 ms`） | 即时 (`484 µs`) | `11.81 s` | `11.81 s` |
+| `PutBatch x256`（100% 唯一新向量） | **`HNSW_GROWING_FLAT=true`** | **48,725 writes/s** *(峰值 55,101)* | 即时 (`313 µs`) | **`676 ms`（快 17.5×）** | **`676 ms`** |
+| `Single Put 512w`（100% 唯一新向量） | **Sync HNSW + `MetaspaceQoS`** | **`27,492 writes/s`**（P50 `12.3 ms` / P99 `60.4 ms`） | 即时 (`338 µs`) | `1.66 s` | `1.71 s` |
+| `Single Put 512w`（100% 唯一新向量） | **`HNSW_GROWING_FLAT=true`** | **21,797 writes/s** | 即时 (`893 µs`) | **`448 ms`（快 3.7×）** | **`448 ms`** |
 
 ---
 

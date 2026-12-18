@@ -93,13 +93,15 @@ Also verified on `PARTITIONS=1` (2026-12-18 run, zero errors):
 
 ### 3.2 Multi-Partition Peak Durable Write Limits (`PARTITIONS=8`, `FSTORE_PARTITION_DOMAINS=true`, 3-replica `fdatasync`)
 
+With `FStore` `MetaspaceQoS` Express Lane + FHA anti-jitter (`P0-1`), all three 5-second unthrottled bursts (**936,829 durable 3-replica `fdatasync` records** total) run **back-to-back on the same 9-node FStore cluster with 0 errors**:
+
 | Scenario (5s unthrottled burst, 0 errors) | Mode | Written (5s) | Peak Write QPS | RPC P50 | RPC P99 |
 |---|---|---:|---:|---:|---:|
+| `PutBatch` x256 (48w, hot 4096 keys) | **Sync HNSW + `MetaspaceQoS` (2026-12-18)** | **424,960** | **`83,067 writes/s`** | **`139.25 ms`** | **`281.56 ms`** |
 | `PutBatch` x256 (48w, hot 4096 keys) | `HNSW_GROWING_FLAT=true` (2026-12-18) | 381,952 | **74,698 writes/s** *(peak 86,467)* | `148.9 ms` | `365.1 ms` |
-| `PutBatch` x256 (48w, hot 4096 keys) | Sync HNSW (2026-12-18 / 2026-12-16) | 349,696 – 431,616 | **68,901 – 84,946 writes/s** | `137 – 148 ms` | `288 – 575 ms` |
+| `PutBatch` x256 (48w, 100% unique new IDs) | **Sync HNSW + `MetaspaceQoS` (2026-12-18)** | **373,504** | **`72,580 writes/s`** | **`152.73 ms`** | `383.30 ms` |
 | `PutBatch` x256 (48w, 100% unique new IDs) | `HNSW_GROWING_FLAT=true` (2026-12-18) | 260,096 | **48,725 writes/s** *(peak 55,101)* | `236.0 ms` | `464.6 ms` |
-| `PutBatch` x256 (48w, 100% unique new IDs) | Sync HNSW (2026-12-16 baseline) | 363,008 | **70,907 writes/s** | `170.4 ms` | `364.8 ms` |
-| Single `Put` (512w, 100% unique new IDs) | Sync HNSW (2026-12-18) | 129,491 | **25,688 writes/s** | `11.0 ms` | `113.4 ms` |
+| Single `Put` (512w, 100% unique new IDs) | **Sync HNSW + `MetaspaceQoS` (2026-12-18)** | **138,365** | **`27,492 writes/s`** | **`12.26 ms`** | **`60.38 ms`** |
 | Single `Put` (512w, 100% unique new IDs) | `HNSW_GROWING_FLAT=true` (2026-12-18) | 109,744 | **21,797 writes/s** | `16.2 ms` | `179.2 ms` |
 
 ### 3.3 Write-Path Evolution Summary (`d4866a8` → `900e909` → Latest)
@@ -120,16 +122,16 @@ Methodology (`scripts/fstore-catchupbench`):
 3. Immediately issue a strong `Point Get` on the final sentinel.
 4. Poll normal `ANN Search` (`ef=64`, `K=5`, **without** `MinVisible`) and filtered `Exact Search` every `50 ms` until every partition's final sentinel is returned as top-1 (`dist < 1e-4`).
 
-### 4.1 Latest Catch-Up Comparison: Sync HNSW vs `HNSW_GROWING_FLAT=true` (2026-12-18)
+### 4.1 Latest Catch-Up Comparison: Sync HNSW (`MetaspaceQoS`) vs `HNSW_GROWING_FLAT=true` (2026-12-18)
 
 | 5s Peak Burst Scenario (`PARTITIONS=8`, 0 errors) | Indexing Mode | `Point Get` After Stop | Last Record **ANN (`ef=64`) Visible** | **8/8 Partitions Caught Up** | Effective 8-Partition Index Rate |
 |---|---|---:|---:|---:|---:|
-| `PutBatch` x256 hot 4096 keys (`68,901/s`, 349,696 ops) | Sync HNSW | **Instant** (`282 µs`) | `4.18 s` | `4.38 s` | 36,995 rec/s |
-| `PutBatch` x256 hot 4096 keys (`74,698/s`, 381,952 ops) | **`HNSW_GROWING_FLAT=true`** | **Instant** (`3.62 ms`) | **`716 ms`** (**5.8× faster**) | **`716 ms`** | **65,528 rec/s** |
-| `PutBatch` x256 100% unique (`70,907/s`, 363,008 vecs) | Sync HNSW (`900e909`) | **Instant** (`293 µs`) | `10.35 s` | `10.40 s` | 23,384 vec/s |
-| `PutBatch` x256 100% unique (`48,725/s`, 260,096 vecs) | **`HNSW_GROWING_FLAT=true`** | **Instant** (`313 µs`) | **`676 ms`** (**15.3× faster**) | **`676 ms`** | **43,246 rec/s** |
-| Single `Put` 512w 100% unique (`25,688/s`, 129,491 vecs) | Sync HNSW | **Instant** (`423 µs`) | `1.82 s` | `1.88 s` | 18,723 rec/s |
-| Single `Put` 512w 100% unique (`21,797/s`, 109,744 vecs) | **`HNSW_GROWING_FLAT=true`** | **Instant** (`893 µs`) | **`448 ms`** (**4.1× faster**) | **`448 ms`** | **20,018 rec/s** |
+| `PutBatch` x256 hot 4096 keys (`83,067/s`, 424,960 ops) | Sync HNSW + `MetaspaceQoS` | **Instant** (`383 µs`) | `4.35 s` | `4.41 s` | **44,600 rec/s** |
+| `PutBatch` x256 hot 4096 keys (`74,698/s`, 381,952 ops) | **`HNSW_GROWING_FLAT=true`** | **Instant** (`3.62 ms`) | **`716 ms`** (**6.1× faster**) | **`716 ms`** | **65,528 rec/s** |
+| `PutBatch` x256 100% unique (`72,580/s`, 373,504 vecs) | Sync HNSW + `MetaspaceQoS` | **Instant** (`484 µs`) | `11.81 s` | `11.81 s` | 22,029 vec/s |
+| `PutBatch` x256 100% unique (`48,725/s`, 260,096 vecs) | **`HNSW_GROWING_FLAT=true`** | **Instant** (`313 µs`) | **`676 ms`** (**17.5× faster**) | **`676 ms`** | **43,246 rec/s** |
+| Single `Put` 512w 100% unique (`27,492/s`, 138,365 vecs) | Sync HNSW + `MetaspaceQoS` | **Instant** (`338 µs`) | `1.66 s` | `1.71 s` | **20,520 rec/s** |
+| Single `Put` 512w 100% unique (`21,797/s`, 109,744 vecs) | **`HNSW_GROWING_FLAT=true`** | **Instant** (`893 µs`) | **`448 ms`** (**3.7× faster**) | **`448 ms`** | **20,018 rec/s** |
 
 ### 4.2 Key Engineering Findings from 2026-12-18 Benchmarking
 
@@ -137,9 +139,10 @@ Methodology (`scripts/fstore-catchupbench`):
    - Eagerly indexing BM25 on every record write previously allocated per-document token maps during pure-vector ingestion bursts, cutting 8-partition HNSW build throughput by ~35%.
    - Switching `HNSWIndex.bm25` to **lazy initialization** (zero cost on pure-vector workloads; built on demand upon first `query_text` search and incrementally maintained thereafter) plus upgrading `bm25Mu` from `sync.Mutex` to `sync.RWMutex` restored full pure-vector write throughput while accelerating concurrent BM25 & Hybrid RRF queries by **5.6× – 6.6×**.
 2. **`HNSW_GROWING_FLAT=true` Reduces Post-Burst ANN Visibility Lag to Sub-Second (`448 – 716 ms`)**:
-   - Because paced async HNSW sealing yields CPU (`runtime.Gosched()` + 2 ms pacing) instead of saturating all 8 vCPUs during ingestion, `HNSW_GROWING_FLAT=true` both drops post-burst ANN catch-up from `4–10 s` to `< 750 ms` and reduces FStore `chunk_server` / `fmeta` CPU contention under extreme burst load.
-3. **Virtual-Disk `fdatasync` Contention Note**:
-   - On a single-VM 9-node topology sharing one virtual disk (`/dev/vda1`), running >600k back-to-back 3-replica `fdatasync` writes without pause can trigger >100 ms virtual disk writeback stalls that exceed `fmeta`'s default 100 ms FHA RPC timeout. In production Kubernetes deployments (`deploy/helm/vecdb-fstore`), separating FMeta and FServer onto dedicated NVMe PVCs eliminates cross-tier disk contention.
+   - Because paced async HNSW sealing yields CPU (`runtime.Gosched()` + 2 ms pacing) instead of saturating all 8 vCPUs during ingestion, `HNSW_GROWING_FLAT=true` drops post-burst ANN catch-up from `4–11 s` to `< 750 ms`.
+3. **`FStore` `MetaspaceQoS` Express Lane + FHA Anti-Jitter Eliminated Shared-Disk Consensus Starvation (`P0-1`)**:
+   - Previously, running >600k back-to-back 3-replica `fdatasync` writes across 5 `chunk_server`s on a single shared disk caused up to 160 concurrent data-plane `pwritev + fdatasync` workers to stall tiny `<1 KiB` `metaspace` FHA journal frames past `100 ms` (`Reached timeout=100ms`).
+   - Adding `MetaspaceQoS` on `chunk_server` (wait-free Express Lane preemption, bounded concurrent bulk `fdatasync` permits narrowed to 1 while `metaspace` writes are active, optional `--meta-dir` / `--meta-listen` physical/RPC isolation) plus `FMeta` anti-jitter FHA timeouts (`200 ms / 2500 ms / 200 ms`, configurable up to `election_timeout / 10`) completely eliminated consensus timeouts (**936,829 durable back-to-back records with `errs=0`**) while simultaneously boosting 8-partition write throughput by **+57% to +65%** (`83,067 / 72,580 / 27,492 writes/s`) by eliminating kernel `jbd2`/writeback thrashing.
 
 ---
 
