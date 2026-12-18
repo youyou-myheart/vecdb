@@ -449,6 +449,71 @@ func TestBM25UpdateDeleteAndGrowingFlatBQDeltaRollback(t *testing.T) {
 	}
 }
 
+func TestDynamicShardedIndexNProbeAndPureBM25AfterSplit(t *testing.T) {
+	ctx := context.Background()
+	cfg := DefaultIndexConfig()
+	cfg.Metric = MetricCosine
+	cfg.Quantization = QuantF32
+	cfg.ExactThreshold = 8
+	segPol := DefaultSegmentPolicy()
+	topoPol := DefaultSplitMergePolicy()
+	topoPol.DefaultNProbe = 1
+
+	dyn, err := NewDynamicShardedIndex(4, cfg, segPol, topoPol, nil, nil, nil, "nprobe-test/")
+	if err != nil {
+		t.Fatalf("NewDynamicShardedIndex: %v", err)
+	}
+	defer dyn.Close()
+
+	// Insert two well-separated clusters into 1 initial shard, then split 1 -> 2.
+	var recs []Record
+	for i := 0; i < 40; i++ {
+		if i%2 == 0 {
+			recs = append(recs, Record{
+				ID:       fmt.Sprintf("left-%02d", i),
+				Revision: 1,
+				Vector:   []float64{1.0, 0.02 * float64(i%5), 0, 0},
+				Payload:  map[string]string{"text": "fstore raft storage"},
+			})
+		} else {
+			recs = append(recs, Record{
+				ID:       fmt.Sprintf("right-%02d", i),
+				Revision: 1,
+				Vector:   []float64{0, 0, 1.0, 0.02 * float64(i%5)},
+				Payload:  map[string]string{"text": "kubernetes helm chart"},
+			})
+		}
+	}
+	if err := dyn.Apply(recs); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	if _, err := dyn.SplitShard(ctx, "index-0000"); err != nil {
+		t.Fatalf("SplitShard: %v", err)
+	}
+
+	// DefaultNProbe=1 hits single-shard fast path and returns left cluster hits.
+	hits, _, err := dyn.Search(Search{Vector: []float64{1, 0, 0, 0}, K: 5})
+	if err != nil || len(hits) != 5 {
+		t.Fatalf("NProbe=1 search failed: hits=%d err=%v", len(hits), err)
+	}
+	for _, h := range hits {
+		if h.Payload["text"] != "fstore raft storage" {
+			t.Fatalf("unexpected cross-cluster hit on NProbe=1: %+v", h)
+		}
+	}
+
+	// Pure BM25 (no vector) still scans all split shards cleanly.
+	bmHits, _, err := dyn.Search(Search{QueryText: "kubernetes helm", K: 5})
+	if err != nil || len(bmHits) == 0 {
+		t.Fatalf("pure BM25 across split shards failed: hits=%d err=%v", len(bmHits), err)
+	}
+
+	// Invalid NProbe rejected.
+	if _, _, err := dyn.Search(Search{Vector: []float64{1, 0, 0, 0}, K: 5, NProbe: -1}); err == nil {
+		t.Fatal("expected error for negative n_probe")
+	}
+}
+
 func BenchmarkTrack2Quantization768D(b *testing.B) {
 	const dim = 768
 	const n = 2000

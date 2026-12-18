@@ -177,3 +177,36 @@ Measured directly on the same 8-vCPU ARM64 Linux VM (`go test -run=^$ -bench="Be
 | `internal/rpcserver` | 0.08 s (`1.14 s` `-race`) | **74.2%** *(up from 68.6%)* | Single + multi-tenant `PutBatch` tests |
 | `internal/blobstate` | 0.14 s (`1.17 s` `-race`) | **72.1%** | — |
 | `cmd/vector-server` | 0.04 s (`1.13 s` `-race`) | **57.9%** *(up from 50.9%)* | `/ui`, mTLS, key rotation, `/v1/admin/*` |
+
+---
+
+## 7. Online Shard Split Impact & Hotspot Isolation (2026-12-18)
+
+Reproducible via `scripts/fstore-split-bench.py` (live 9-node FStore E2E) and `DynamicShardedIndex` engine benchmarks (`Search.NProbe` / `SplitMergePolicy.DefaultNProbe` + inline 2-segment execution).
+
+### 7.1 Engine-Level Cascading Online Split & Hotspot Isolation (`128d Cosine f32`, 16k+ Vectors across 8 Clusters, 32 Readers + 8 Writers)
+
+| Phase / Routing Mode | Active Shards | Read Throughput | Read P50 / P99 | Write Throughput | Write P50 / P99 | Errors |
+|---|---:|---:|---:|---:|---:|---:|
+| **Pre-Split** (1 giant shard, uniform) | 1 | 72,284 /s | `51 µs` / `5.39 ms` | 2,167 /s | `3.52 ms` / `5.56 ms` | **0** |
+| **Pre-Split** (1 giant shard, **Hot C0 write skew**) | 1 | 66,475 /s | `53 µs` / `5.79 ms` | 2,000 /s | `3.84 ms` / `5.49 ms` | **0** |
+| **Pre-Split Pure Write** (0R + 16W) | 1 | — | — | 6,728 /s | `2.32 ms` / `3.39 ms` | **0** |
+| **DURING Online Split `1 → 2`** (`2.83 s`, `NProbe=2`) | 1→2 | 44,640 /s | `74 µs` / `9.69 ms` | 1,390 /s | `5.22 ms` / `12.45 ms` | **0** |
+| **DURING Online Split `2 → 4`** (`3.89 s`, `NProbe=2`) | 2→4 | 21,414 /s | `282 µs` / `16.88 ms` | 1,374 /s | `3.91 ms` / `25.50 ms` | **0** |
+| **DURING Online Split `4 → 8`** (`5.43 s`, `NProbe=2`) | 4→8 | 25,255 /s | `253 µs` / `17.86 ms` | 1,142 /s | `3.98 ms` / `48.25 ms` | **0** |
+| **Post-Split** (`NProbe=0` all-8 broadcast, `Recall@10=0.8788`) | 8 | 7,147 /s | `2.86 ms` / `18.25 ms` | 444 /s | `20.03 ms` / `34.16 ms` | **0** |
+| **Post-Split** (**`NProbe=2`**, **`Recall@10=0.8788` = 100% parity**) | 8 | **28,547 /s (4.0×)** | **`245 µs`** / `18.60 ms` | **1,168 /s (2.6×)** | `4.51 ms` / `37.07 ms` | **0** |
+| **Post-Split** (**`NProbe=1`**, `Recall@10=0.7688`) | 8 | **55,579 /s (7.8×)** | **`111 µs`** / `11.53 ms` | **1,805 /s (4.1×)** | `2.74 ms` / `24.85 ms` | **0** |
+| **Post-Split** (**`NProbe=1`, Hot C0 write skew isolated!**) | 8 | **59,973 /s (8.4×)** | **`104 µs`** / `14.33 ms` | **1,724 /s** | **`1.07 ms` (3.6× faster vs Pre-Split!)** | **0** |
+| **Post-Split Pure Write** (0R + 16W across 8 shards) | 8 | — | — | **29,519 – 32,214 /s (4.4× – 4.8×)** | **`145 – 157 µs` (15× faster!)** | **0** |
+
+### 7.2 End-to-End 9-Node FStore Live HTTP Online Split Under Load (`scripts/fstore-split-bench.py`, `64d f32`, 16 HTTP Readers + 4 HTTP Writers)
+
+| Phase | Active Shards | HTTP Read QPS | HTTP Read P50 / P99 | HTTP Write QPS | HTTP Write P50 / P99 | Errors |
+|---|---:|---:|---:|---:|---:|---:|
+| **Pre-Split** (1 shard, uniform) | 1 | 7,096 /s | `1.98 ms` / `6.44 ms` | 1,082 /s | `3.41 ms` / `8.01 ms` | **0** |
+| **Pre-Split** (1 shard, Hot C0 skew) | 1 | 7,175 /s | `1.94 ms` / `6.58 ms` | 1,085 /s | `3.43 ms` / `8.25 ms` | **0** |
+| **DURING 3 Live FStore `.vseg` Splits (`1→2→4` in `803 ms`)** | 1→4 | **6,900 /s (-2.7%)** | **`1.93 ms`** / `8.51 ms` | **921 /s (-14.9%)** | `3.69 ms` / `13.78 ms` | **0** |
+| **Post-Split** (4 shards, `n_probe=2`) | 4 | 6,847 /s | `2.01 ms` / `6.89 ms` | 1,057 /s | `3.47 ms` / `8.87 ms` | **0** |
+| **Post-Split** (4 shards, `n_probe=1`, Hot C0 isolated) | 4 | **7,137 /s** | **`1.95 ms`** / **`6.43 ms`** | **1,084 /s** | **`3.40 ms`** / `8.63 ms` | **0** |
+

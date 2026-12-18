@@ -186,6 +186,7 @@ type Search struct {
 	IndexPartitions []IndexPartitionID `json:"index_partitions,omitempty"`
 	Exact           bool               `json:"exact,omitempty"`
 	EFSearch        int                `json:"ef_search,omitempty"`
+	NProbe          int                `json:"n_probe,omitempty"`
 	Vector          []float64          `json:"vector,omitempty"`
 	VectorF32       []float32          `json:"vector_f32,omitempty"`
 	K               int                `json:"k"`
@@ -408,6 +409,9 @@ func validateQuery(q Search, d int) error {
 	}
 	if q.K < 1 || q.K > 1000 {
 		return errors.New("k must be between 1 and 1000")
+	}
+	if q.NProbe < 0 || q.NProbe > MaxDynamicShards {
+		return errors.New("n_probe must be between 0 and 4096")
 	}
 	if err := validateFilterClauses(q.FilterClauses); err != nil {
 		return err

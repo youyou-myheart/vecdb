@@ -43,6 +43,7 @@ jobs:
             scripts/fstore-onebox.py \
             scripts/fstore-e2ebench.py \
             scripts/fstore-perf-limits.py \
+            scripts/fstore-split-bench.py \
             scripts/fstore-ops-verify.py \
             scripts/fstore-chaos-verify.py \
             scripts/vecdb-backup.py \

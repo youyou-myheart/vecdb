@@ -17,6 +17,7 @@ type SplitMergePolicy struct {
 	MinSplitBalance    float64       `json:"min_split_balance"`
 	MaxConcurrentTasks int           `json:"max_concurrent_tasks"`
 	DrainGracePeriod   time.Duration `json:"drain_grace_period"`
+	DefaultNProbe      int           `json:"default_n_probe,omitempty"`
 }
 
 func DefaultSplitMergePolicy() SplitMergePolicy {
@@ -461,11 +462,24 @@ func (d *DynamicShardedIndex) Search(q Search) ([]Hit, QueryStats, error) {
 				targetShards = append(targetShards, ms)
 			}
 		} else {
+			hasVec := len(q.VectorF32) > 0 || len(q.Vector) > 0
 			var orderedIDs []IndexPartitionID
 			if len(q.VectorF32) > 0 {
 				orderedIDs = v.routing.QueryShardsF32(q.VectorF32)
-			} else {
+			} else if len(q.Vector) > 0 {
 				orderedIDs = v.routing.QueryShards(q.Vector)
+			} else {
+				orderedIDs = make([]IndexPartitionID, 0, len(v.queryable))
+				for id := range v.queryable {
+					orderedIDs = append(orderedIDs, id)
+				}
+			}
+			nprobe := q.NProbe
+			if nprobe <= 0 {
+				nprobe = d.topoPolicy.DefaultNProbe
+			}
+			if !q.Exact && hasVec && nprobe > 0 && nprobe < len(orderedIDs) {
+				orderedIDs = orderedIDs[:nprobe]
 			}
 			for _, id := range orderedIDs {
 				if ms := v.shards[id]; ms != nil {

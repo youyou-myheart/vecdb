@@ -529,7 +529,7 @@ func (si *SegmentedIndex) SearchWithStats(q Search) ([]Hit, QueryStats, error) {
 	}
 
 	results := make([]segResult, len(tasks))
-	if len(tasks) <= 1 {
+	if len(tasks) <= 2 {
 		for i, fn := range tasks {
 			results[i].hits, results[i].stats, results[i].err = fn()
 		}
