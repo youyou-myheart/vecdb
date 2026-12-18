@@ -4,7 +4,13 @@ Go 服务提供向量读写、HNSW 和精确检索、属性过滤。TiKV 持久�
 
 可通过 [FHA 选主模式](docs/fstore-fha.md) 把日志写入者选举和根 Blob 目录交给 FHA。业务 WAL 始终写入普通 Pool 的 Blob。
 
-可选的 [FStore 后端](docs/fstore.md) 使用 `-tags=fstore` 构建。业务日志、状态快照和不可变对象写入 Blob，内存状态机提供读取，默认模式下 FMeta KV 保存写入者、根索引和临时分配名称。各 namespace、Collection 和 Bucket 独立恢复，提交不依赖跨 Shard 事务。旧 FStore KV 格式须停写后用 [fstore-migrate](docs/fstore.md#旧版-fstore-kv-离线导入) 导入。
+可选的 [FStore 后端](docs/fstore.md) 使用 `-tags="fstore fha"` 构建。业务日志、状态快照和不可变对象写入 Blob，内存状态机提供读取，默认模式下 FMeta KV 保存写入者、根索引和临时分配名称。各 namespace、Collection 和 Bucket 独立恢复，提交不依赖跨 Shard 事务。旧 FStore KV 格式须停写后用 [fstore-migrate](docs/fstore.md#旧版-fstore-kv-离线导入) 导入。
+
+最新 `vecdb + FStore` 生产能力、测试报告与性能基线文档索引：
+- **综合测试、混沌高可用演练与性能验证报告**：[docs/test-report.md](docs/test-report.md)
+- **9 节点 FStore 端到端性能极限、GrowingFlat 追平、768d BQ 与在线 Split 基线**：[docs/fstore-perf-baseline.md](docs/fstore-perf-baseline.md)
+- **Python HTTP/Admin SDK 与 MCP Vector Memory Server 指南**：[docs/mcp-and-python-sdk.md](docs/mcp-and-python-sdk.md)
+- **内置 Web 运维台 (`/ui`)、Grafana 仪表盘、Docker Compose 与 Kubernetes Helm Chart**：`deploy/docker-compose.fstore.yml`、`deploy/grafana/`、`deploy/helm/vecdb-fstore/`、`scripts/vecdb-backup.py`
 
 先阅读 [当前架构与分区设计](ARCHITECTURE.md)：其中说明了两层分区、Worker 部署与图副本复制。DataPartition 和 IndexPartition 共用选主与日志接口，Dispatcher 按来源 LSN 续读并投递给目标索引。详见 [分片日志协议与数据流](CLUSTER_ROUTING.md#分片日志接口)。
 
