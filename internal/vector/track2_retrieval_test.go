@@ -2,6 +2,7 @@ package vector
 
 import (
 	"context"
+	"fmt"
 	"math"
 	"math/rand"
 	"path/filepath"
@@ -446,4 +447,223 @@ func TestBM25UpdateDeleteAndGrowingFlatBQDeltaRollback(t *testing.T) {
 	if d := bqDistance(MetricL2, bv1, bv2); math.Abs(d-0.25) > 1e-9 {
 		t.Fatalf("expected normalized Hamming distance 0.25, got %v", d)
 	}
+}
+
+func BenchmarkTrack2Quantization768D(b *testing.B) {
+	const dim = 768
+	const n = 2000
+	rng := rand.New(rand.NewSource(768))
+	randUnit := func() []float64 {
+		v := make([]float64, dim)
+		var norm float64
+		for j := 0; j < dim; j++ {
+			x := rng.NormFloat64()
+			v[j] = x
+			norm += x * x
+		}
+		inv := 1.0 / math.Sqrt(norm)
+		for j := range v {
+			v[j] *= inv
+		}
+		return v
+	}
+	centers := make([][]float64, 40)
+	for c := range centers {
+		centers[c] = randUnit()
+	}
+	recs := make([]Record, n)
+	for i := 0; i < n; i++ {
+		c := centers[i%len(centers)]
+		v := make([]float64, dim)
+		var norm float64
+		for j := 0; j < dim; j++ {
+			x := c[j] + 0.15*rng.NormFloat64()
+			v[j] = x
+			norm += x * x
+		}
+		inv := 1.0 / math.Sqrt(norm)
+		for j := range v {
+			v[j] *= inv
+		}
+		recs[i] = Record{
+			ID:       fmt.Sprintf("v-%05d", i),
+			Revision: 1,
+			Vector:   v,
+			Payload:  map[string]string{"cluster": fmt.Sprintf("c%02d", i%len(centers))},
+		}
+	}
+
+	exactIdx, err := NewExactIndexWithMetric(dim, MetricCosine)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := exactIdx.Apply(recs); err != nil {
+		b.Fatal(err)
+	}
+	gt := make([]map[string]struct{}, len(centers))
+	for qi, qv := range centers {
+		hits, err := exactIdx.Search(Search{Vector: qv, K: 10})
+		if err != nil {
+			b.Fatal(err)
+		}
+		set := make(map[string]struct{}, len(hits))
+		for _, h := range hits {
+			set[h.ID] = struct{}{}
+		}
+		gt[qi] = set
+	}
+
+	for _, quant := range []string{QuantF32, QuantSQ8, QuantBQ} {
+		b.Run("quant="+quant, func(b *testing.B) {
+			cfg := IndexConfig{
+				M: 16, EFConstruction: 128, EFSearch: 64,
+				ExactThreshold: 64, MaxCandidates: 1024,
+				Metric: MetricCosine, Quantization: quant,
+			}
+			idx, err := NewHNSWIndex(dim, cfg)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if err := idx.Apply(recs); err != nil {
+				b.Fatal(err)
+			}
+			// Measure Recall@10 over all 40 cluster queries
+			var matched int
+			for qi, qv := range centers {
+				hits, err := idx.Search(Search{Vector: qv, K: 10})
+				if err != nil {
+					b.Fatal(err)
+				}
+				for _, h := range hits {
+					if _, ok := gt[qi][h.ID]; ok {
+						matched++
+					}
+				}
+			}
+			recall := float64(matched) / float64(len(centers)*10)
+			b.ReportMetric(recall, "recall@10")
+
+			b.ResetTimer()
+			b.RunParallel(func(pb *testing.PB) {
+				qi := 0
+				for pb.Next() {
+					qv := centers[qi%len(centers)]
+					qi++
+					if _, err := idx.Search(Search{Vector: qv, K: 10}); err != nil {
+						b.Error(err)
+						return
+					}
+				}
+			})
+		})
+	}
+}
+
+func BenchmarkTrack2HybridAndRichFilters(b *testing.B) {
+	const dim = 128
+	const n = 5000
+	rng := rand.New(rand.NewSource(128))
+	topics := []string{"fstore raft failover recovery", "kubernetes helm deployment runbook", "binary quantization memory reduction", "distributed hnsw vector index", "multi tenant rbac audit log"}
+	cats := []string{"rag", "ops", "ml", "infra", "sec"}
+
+	cfg := IndexConfig{
+		M: 16, EFConstruction: 128, EFSearch: 64,
+		ExactThreshold: 64, MaxCandidates: 1024,
+		Metric: MetricCosine, Quantization: QuantF32,
+	}
+	idx, err := NewHNSWIndex(dim, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	recs := make([]Record, n)
+	for i := 0; i < n; i++ {
+		v := make([]float64, dim)
+		var norm float64
+		for j := 0; j < dim; j++ {
+			x := rng.NormFloat64()
+			v[j] = x
+			norm += x * x
+		}
+		inv := 1.0 / math.Sqrt(norm)
+		for j := range v {
+			v[j] *= inv
+		}
+		recs[i] = Record{
+			ID:       fmt.Sprintf("doc-%05d", i),
+			Revision: 1,
+			Vector:   v,
+			Payload: map[string]string{
+				"category": cats[i%len(cats)],
+				"price":    fmt.Sprintf("%d", (i%100)+1),
+				"body":     fmt.Sprintf("%s section %d", topics[i%len(topics)], i%50),
+			},
+		}
+	}
+	if err := idx.Apply(recs); err != nil {
+		b.Fatal(err)
+	}
+	qv := recs[0].Vector
+	// Warm lazy BM25 index once before measuring steady-state queries
+	if _, err := idx.Search(Search{QueryText: "fstore raft recovery", K: 10}); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("DenseANN_128d", func(b *testing.B) {
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := idx.Search(Search{Vector: qv, K: 10}); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+
+	b.Run("RichFilterClauses_RangeAndIn", func(b *testing.B) {
+		q := Search{
+			Vector: qv,
+			K:      10,
+			FilterClauses: []FilterClause{
+				{Field: "category", Op: FilterOpIn, Values: []string{"rag", "ops"}},
+				{Field: "price", Op: FilterOpGte, Value: "10"},
+				{Field: "price", Op: FilterOpLte, Value: "30"},
+			},
+		}
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := idx.Search(q); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+
+	b.Run("PureBM25_5kDocs", func(b *testing.B) {
+		q := Search{QueryText: "fstore raft failover recovery", K: 10}
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := idx.Search(q); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
+
+	b.Run("HybridRRF_VectorPlusBM25", func(b *testing.B) {
+		q := Search{Vector: qv, QueryText: "fstore raft failover recovery", HybridAlpha: 0.5, RRFK: 60, K: 10}
+		b.ResetTimer()
+		b.RunParallel(func(pb *testing.PB) {
+			for pb.Next() {
+				if _, err := idx.Search(q); err != nil {
+					b.Error(err)
+					return
+				}
+			}
+		})
+	})
 }

@@ -141,6 +141,12 @@ func main() {
 
 	vecs := unitVecs(4096, *dim, 42)
 	var seq, okWrites, errWrites atomic.Int64
+	var firstErr atomic.Value
+	recordErr := func(msg string) {
+		if msg != "" && firstErr.Load() == nil {
+			firstErr.CompareAndSwap(nil, msg)
+		}
+	}
 	latPerW := make([][]int64, *workers)
 	for i := range latPerW {
 		latPerW[i] = make([]int64, 0, 2048)
@@ -172,6 +178,7 @@ func main() {
 					})
 					lats = append(lats, time.Since(t0).Nanoseconds())
 					if err != nil {
+						recordErr(err.Error())
 						errWrites.Add(1)
 					} else {
 						okWrites.Add(1)
@@ -196,11 +203,13 @@ func main() {
 					resp, err := c.PutBatch(ctx, &pb.PutBatchRequest{Items: items})
 					lats = append(lats, time.Since(t0).Nanoseconds())
 					if err != nil {
+						recordErr(err.Error())
 						errWrites.Add(int64(bs))
 					} else {
 						bad := 0
 						for _, r := range resp.Results {
 							if !r.Durable || r.Error != "" {
+								recordErr(r.Error)
 								bad++
 							}
 						}
@@ -369,6 +378,9 @@ func main() {
 	}
 
 	if rep.Errors > 0 || !rep.PointGetOK || rep.IdxCaughtUp < rep.Partitions || rep.ANNVisible < rep.Partitions {
+		if msg, ok := firstErr.Load().(string); ok && msg != "" {
+			fmt.Fprintf(os.Stderr, "first write error: %s\n", msg)
+		}
 		os.Exit(1)
 	}
 }

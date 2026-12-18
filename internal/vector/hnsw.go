@@ -67,6 +67,7 @@ type HNSWIndex struct {
 	sq8                  map[string]quantizedVec
 	bq                   map[string]bqVec
 	postings             payloadIndex
+	bm25Mu               sync.RWMutex
 	bm25                 *bm25Index
 	dimension            int
 	config               IndexConfig
@@ -109,7 +110,6 @@ func NewHNSWIndex(d int, c IndexConfig) (*HNSWIndex, error) {
 		sq8:            sq,
 		bq:             bq,
 		postings:       payloadIndex{},
-		bm25:           newBM25Index(),
 		dimension:      d,
 		config:         c,
 		exactThreshold: c.ExactThreshold,
@@ -167,10 +167,12 @@ func (i *HNSWIndex) rebuildAuxIndexesLocked() error {
 	} else {
 		i.bq = nil
 	}
-	i.bm25 = newBM25Index()
-	for _, r := range i.records {
-		if !r.Deleted {
-			i.bm25.add(r)
+	if i.bm25 != nil {
+		i.bm25 = newBM25Index()
+		for _, r := range i.records {
+			if !r.Deleted {
+				i.bm25.add(r)
+			}
 		}
 	}
 	for label, meta := range i.nodes {
@@ -420,6 +422,35 @@ func (i *HNSWIndex) SearchWithStats(q Search) ([]Hit, QueryStats, error) {
 	return i.searchWithStatsLocked(q, true)
 }
 
+func (i *HNSWIndex) searchBM25RLocked(queryText string, fields []string, allowed map[string]struct{}, k int) []bm25Hit {
+	i.bm25Mu.RLock()
+	bm := i.bm25
+	if bm != nil {
+		hits := bm.search(queryText, fields, allowed, k)
+		i.bm25Mu.RUnlock()
+		return hits
+	}
+	i.bm25Mu.RUnlock()
+
+	i.bm25Mu.Lock()
+	if i.bm25 == nil {
+		built := newBM25Index()
+		for _, r := range i.records {
+			if !r.Deleted {
+				built.add(r)
+			}
+		}
+		i.bm25 = built
+	}
+	bm = i.bm25
+	i.bm25Mu.Unlock()
+
+	i.bm25Mu.RLock()
+	hits := bm.search(queryText, fields, allowed, k)
+	i.bm25Mu.RUnlock()
+	return hits
+}
+
 func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit, QueryStats, error) {
 	stats := QueryStats{}
 	if i.poison != nil {
@@ -459,7 +490,7 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 		}
 		if !hasVec {
 			stats.Plan = "bm25"
-			lex := i.bm25.search(q.QueryText, q.TextFields, allowed, q.K)
+			lex := i.searchBM25RLocked(q.QueryText, q.TextFields, allowed, q.K)
 			return fuseHybridRRF(nil, lex, i.records, 0, q.RRFK, q.K), stats, nil
 		}
 		candK := min(max(q.K*4, 50), 1000)
@@ -470,7 +501,7 @@ func (i *HNSWIndex) searchWithStatsLocked(q Search, returnExactHits bool) ([]Hit
 		if err != nil {
 			return nil, denseStats, err
 		}
-		lex := i.bm25.search(q.QueryText, q.TextFields, allowed, candK)
+		lex := i.searchBM25RLocked(q.QueryText, q.TextFields, allowed, candK)
 		denseStats.Plan = "hybrid-rrf"
 		return fuseHybridRRF(denseHits, lex, i.records, q.HybridAlpha, q.RRFK, q.K), denseStats, nil
 	}
